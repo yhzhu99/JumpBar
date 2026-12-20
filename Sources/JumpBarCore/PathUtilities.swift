@@ -56,6 +56,14 @@ public enum PathUtilities {
         return normalized
     }
 
+    /// Returns the normalized parent directory of `path` (`/` returns `/`).
+    public static func parentDirectory(of path: String, homeDirectory: String = NSHomeDirectory()) -> String {
+        let normalized = normalizePath(path, homeDirectory: homeDirectory)
+        if normalized.isEmpty || normalized == "/" { return "/" }
+        let parent = (normalized as NSString).deletingLastPathComponent
+        return parent.isEmpty ? "/" : parent
+    }
+
     /// Returns a compact abbreviated parent path for display beneath/beside a folder name.
     public static func abbreviatedParentPath(for path: String, homeDirectory: String = NSHomeDirectory()) -> String {
         let normalized = normalizePath(path, homeDirectory: homeDirectory)
@@ -91,9 +99,13 @@ public enum PathUtilities {
         return (normalized, false, false)
     }
 
-    /// Checks whether a directory exists, rejecting unmounted `/Volumes/<name>` targets
-    /// immediately before probing deeper into potentially disconnected external or network shares.
-    public static func directoryExists(_ path: String, fileManager: FileManager = .default) -> Bool {
+    /// Checks whether a path exists (either directory or regular file), rejecting unmounted
+    /// `/Volumes/<name>` targets immediately before probing deeper into potentially disconnected shares.
+    public static func itemExists(
+        _ path: String,
+        requireDirectory: Bool = false,
+        fileManager: FileManager = .default
+    ) -> Bool {
         let normalized = normalizePath(path)
         guard !normalized.isEmpty else { return false }
 
@@ -112,6 +124,14 @@ public enum PathUtilities {
         }
 
         var isDir: ObjCBool = false
-        return fileManager.fileExists(atPath: normalized, isDirectory: &isDir) && isDir.boolValue
+        guard fileManager.fileExists(atPath: normalized, isDirectory: &isDir) else {
+            return false
+        }
+        return requireDirectory ? isDir.boolValue : true
+    }
+
+    /// Checks whether a directory exists, rejecting unmounted `/Volumes/<name>` targets immediately.
+    public static func directoryExists(_ path: String, fileManager: FileManager = .default) -> Bool {
+        itemExists(path, requireDirectory: true, fileManager: fileManager)
     }
 }

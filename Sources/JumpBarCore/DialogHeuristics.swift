@@ -21,6 +21,7 @@ public struct AXDialogCandidate: Equatable, Sendable {
     public let identifier: String
     public let title: String
     public let description: String
+    public let okButtonTitle: String
     public let childIdentifiers: Set<String>
     public let childRoles: Set<String>
     public let childTitles: Set<String>
@@ -33,6 +34,7 @@ public struct AXDialogCandidate: Equatable, Sendable {
         identifier: String = "",
         title: String = "",
         description: String = "",
+        okButtonTitle: String = "",
         childIdentifiers: Set<String> = [],
         childRoles: Set<String> = [],
         childTitles: Set<String> = [],
@@ -44,11 +46,36 @@ public struct AXDialogCandidate: Equatable, Sendable {
         self.identifier = identifier
         self.title = title
         self.description = description
+        self.okButtonTitle = okButtonTitle
         self.childIdentifiers = childIdentifiers
         self.childRoles = childRoles
         self.childTitles = childTitles
         self.hostBundleIdentifier = hostBundleIdentifier
         self.isXPCFilePanelProcess = isXPCFilePanelProcess
+    }
+}
+
+/// Resolved navigation target and user-facing feedback for jumping to a file or folder item.
+public struct ResolvedJumpTarget: Equatable, Sendable {
+    /// Exact path injected via `⇧⌘G` into the active file dialog.
+    public let injectionPath: String
+    /// Directory path recorded in Jump History (always a folder, even when selecting a file).
+    public let historyDirectoryPath: String
+    /// True when injecting a file path directly to highlight/select that file in an Open dialog.
+    public let isFileSelection: Bool
+    /// Concise inline confirmation toast text.
+    public let toastMessage: String
+
+    public init(
+        injectionPath: String,
+        historyDirectoryPath: String,
+        isFileSelection: Bool,
+        toastMessage: String
+    ) {
+        self.injectionPath = injectionPath
+        self.historyDirectoryPath = historyDirectoryPath
+        self.isFileSelection = isFileSelection
+        self.toastMessage = toastMessage
     }
 }
 
@@ -93,34 +120,40 @@ public enum DialogHeuristics {
         }
 
         // 1. Direct AppKit panel AX identifiers (empirically verified on macOS 27.2.1).
-        if openPanelIdentifiers.contains(candidate.identifier) {
-            return .openPanel
-        }
-        if savePanelIdentifiers.contains(candidate.identifier) {
+        let hasSaveField = candidate.childIdentifiers.contains("saveAsNameTextField")
+            || candidate.childIdentifiers.contains("NS_OPEN_SAVE_DISCLOSURE_TRIANGLE")
+            || candidate.childIdentifiers.contains("nameFieldLabel")
+        let lowerOK = candidate.okButtonTitle.lowercased()
+        let okSuggestsSave = lowerOK.hasPrefix("save") || lowerOK.hasPrefix("export")
+        let descSuggestsSave = candidate.description.lowercased().contains("save")
+
+        if savePanelIdentifiers.contains(candidate.identifier) || hasSaveField {
             return .savePanel
+        }
+        if openPanelIdentifiers.contains(candidate.identifier) {
+            return okSuggestsSave ? .savePanel : .openPanel
         }
 
         // 2. Child control signature (works even on localized titles or custom panel subclasses).
-        let hasSaveField = candidate.childIdentifiers.contains("saveAsNameTextField")
-            || candidate.childIdentifiers.contains("NS_OPEN_SAVE_DISCLOSURE_TRIANGLE")
         let hasWherePopup = candidate.childIdentifiers.contains("where popup")
         let hasOkAndCancel = candidate.childIdentifiers.contains("OKButton")
             && candidate.childIdentifiers.contains("CancelButton")
         let hasSignatureChild = !candidate.childIdentifiers.isDisjoint(with: panelSignatureChildIdentifiers)
 
-        if hasSaveField {
-            return .savePanel
-        }
         if hasWherePopup && (hasOkAndCancel || candidate.role == "AXSheet" || candidate.isXPCFilePanelProcess) {
-            return candidate.description.lowercased().contains("save") ? .savePanel : .openPanel
+            return (okSuggestsSave || descSuggestsSave) ? .savePanel : .openPanel
         }
         if hasOkAndCancel && hasSignatureChild {
-            return candidate.description.lowercased().contains("save") ? .savePanel : .openPanel
+            return (okSuggestsSave || descSuggestsSave) ? .savePanel : .openPanel
         }
 
         // 3. Out-of-process sandboxed XPC service window fallback (TextEdit, WeChat, Safari, etc.).
         if candidate.isXPCFilePanelProcess && (hasOkAndCancel || hasWherePopup || hasSignatureChild || hasSaveField) {
-            return hasSaveField ? .savePanel : .genericFileDialog
+            if okSuggestsSave || descSuggestsSave { return .savePanel }
+            if lowerOK.hasPrefix("open") || lowerOK.hasPrefix("choose") || lowerOK.hasPrefix("select") || lowerOK.hasPrefix("upload") {
+                return .openPanel
+            }
+            return .genericFileDialog
         }
 
         // 4. Secondary heuristic for Chrome / Edge / VS Code / Electron / WeChat / custom native panels:
@@ -132,16 +165,65 @@ public enum DialogHeuristics {
         let hasSearchField = candidate.childIdentifiers.contains("Search")
         if hasOkAndCancel && (hasBrowserOrOutline || hasSearchField) && hasPopUp {
             let lowerTitle = candidate.title.lowercased()
-            if lowerTitle.contains("save") || lowerTitle.contains("export") {
+            if okSuggestsSave || descSuggestsSave || lowerTitle.contains("save") || lowerTitle.contains("export") {
                 return .savePanel
             }
             return .openPanel
         }
         if candidate.role == "AXSheet" && hasBrowserOrOutline && hasPopUp && (hasOkAndCancel || hasSearchField) {
-            return .openPanel
+            return (okSuggestsSave || descSuggestsSave) ? .savePanel : .openPanel
         }
 
         return nil
+    }
+
+    /// Resolves the exact jump target and feedback toast for selecting `item` in `dialogKind`.
+    /// - Folder items always navigate into the folder.
+    /// - File items in Open dialogs navigate to and select the file (unless `forceEnclosingFolder` is set).
+    /// - File items in Save dialogs (or when `forceEnclosingFolder == true`) navigate to the enclosing folder
+    ///   so the Save As filename field stays untouched.
+    public static func resolveJumpTarget(
+        for item: DirectoryItem,
+        in dialogKind: ActiveDialogSnapshot.DialogKind,
+        forceEnclosingFolder: Bool = false
+    ) -> ResolvedJumpTarget {
+        if item.isDirectory {
+            return ResolvedJumpTarget(
+                injectionPath: item.path,
+                historyDirectoryPath: item.path,
+                isFileSelection: false,
+                toastMessage: "Jumped to \(item.name)"
+            )
+        }
+
+        let parentFolder = item.enclosingDirectoryPath
+        let parentName = PathUtilities.folderName(for: parentFolder)
+
+        if forceEnclosingFolder {
+            return ResolvedJumpTarget(
+                injectionPath: parentFolder,
+                historyDirectoryPath: parentFolder,
+                isFileSelection: false,
+                toastMessage: "Opened folder \(parentName)"
+            )
+        }
+
+        switch dialogKind {
+        case .savePanel:
+            return ResolvedJumpTarget(
+                injectionPath: parentFolder,
+                historyDirectoryPath: parentFolder,
+                isFileSelection: false,
+                toastMessage: "Switched to \(parentName)"
+            )
+        case .openPanel, .genericFileDialog:
+            return ResolvedJumpTarget(
+                injectionPath: item.path,
+                historyDirectoryPath: parentFolder,
+                isFileSelection: true,
+                toastMessage: "Selected \(item.name)"
+            )
+        }
     }
 
     /// Identifies macOS's native "Go to the Folder" sheet (`⇧⌘G`) across macOS 14–27.

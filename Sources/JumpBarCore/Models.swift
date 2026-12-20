@@ -63,18 +63,19 @@ public enum DirectorySectionKind: String, Sendable, CaseIterable, Hashable {
         case .finder: return "Open in Finder"
         case .favorites: return "Favorites"
         case .recentAndFrequent: return "Recent & Frequent"
-        case .searchResults: return "Folders"
+        case .searchResults: return "Files & Folders"
         }
     }
 }
 
-/// A folder candidate ready for presentation and navigation.
+/// A file or folder candidate ready for presentation and navigation.
 public struct DirectoryItem: Identifiable, Hashable, Sendable {
     public let id: String
     public let path: String
     public let canonicalPath: String
     public let name: String
     public let displayParentPath: String
+    public let isDirectory: Bool
     public let source: DirectorySource
     public let isFavorite: Bool
     public let isOpenInFinder: Bool
@@ -84,11 +85,23 @@ public struct DirectoryItem: Identifiable, Hashable, Sendable {
     public let matchedNameIndices: [Int]
     public let matchedPathIndices: [Int]
 
+    /// Enclosing directory path (returns `path` itself for folders, or parent directory for files).
+    public var enclosingDirectoryPath: String {
+        isDirectory ? path : PathUtilities.parentDirectory(of: path)
+    }
+
+    /// Lowercased filename extension (empty string for folders or extensionless files).
+    public var fileExtension: String {
+        guard !isDirectory else { return "" }
+        return (name as NSString).pathExtension.lowercased()
+    }
+
     public init(
         path: String,
         canonicalPath: String? = nil,
         name: String? = nil,
         displayParentPath: String? = nil,
+        isDirectory: Bool = true,
         source: DirectorySource,
         isFavorite: Bool = false,
         isOpenInFinder: Bool = false,
@@ -105,6 +118,7 @@ public struct DirectoryItem: Identifiable, Hashable, Sendable {
         self.canonicalPath = canon
         self.name = name ?? PathUtilities.folderName(for: normalized)
         self.displayParentPath = displayParentPath ?? PathUtilities.abbreviatedParentPath(for: normalized)
+        self.isDirectory = isDirectory
         self.source = source
         self.isFavorite = isFavorite
         self.isOpenInFinder = isOpenInFinder
@@ -208,9 +222,71 @@ public struct IndexedDirectory: Hashable, Sendable {
     }
 }
 
-/// Connection state for the companion Tinycast binary folder index.
+/// Compact file entry stored in `TinycastIndexSnapshot`, referencing its parent directory by index
+/// so 57,000+ files avoid eager full-path string concatenation and stay cache-friendly.
+public struct IndexedFile: Hashable, Sendable {
+    public let parentDirIndex: Int32
+    public let name: String
+    public let lowerNameOffset: Int32
+    public let lowerNameLength: Int32
+    public let modifiedAt: TimeInterval
+
+    public init(
+        parentDirIndex: Int32,
+        name: String,
+        lowerNameOffset: Int32,
+        lowerNameLength: Int32,
+        modifiedAt: TimeInterval = 0
+    ) {
+        self.parentDirIndex = parentDirIndex
+        self.name = name
+        self.lowerNameOffset = lowerNameOffset
+        self.lowerNameLength = lowerNameLength
+        self.modifiedAt = modifiedAt
+    }
+}
+
+/// Complete compact in-memory snapshot of Tinycast's indexed directories and files.
+public struct TinycastIndexSnapshot: Equatable, Sendable {
+    public let directories: [IndexedDirectory]
+    public let files: [IndexedFile]
+    /// Single contiguous UTF-8 lowercase filename arena shared across all `files` for fast L2 scanning.
+    public let fileLowerNameArena: [UInt8]
+
+    public static let empty = TinycastIndexSnapshot(directories: [], files: [], fileLowerNameArena: [])
+
+    public var isEmpty: Bool {
+        directories.isEmpty && files.isEmpty
+    }
+
+    public init(directories: [IndexedDirectory], files: [IndexedFile], fileLowerNameArena: [UInt8]) {
+        self.directories = directories
+        self.files = files
+        self.fileLowerNameArena = fileLowerNameArena
+    }
+
+    /// Reconstructs the full POSIX path for `file` lazily from its parent directory.
+    public func fullPath(for file: IndexedFile) -> String {
+        let parent = directories[Int(file.parentDirIndex)].path
+        return parent == "/" ? ("/" + file.name) : (parent + "/" + file.name)
+    }
+
+    /// Reconstructs the canonical (symlink-resolved) path for `file` lazily from its parent directory.
+    public func canonicalPath(for file: IndexedFile) -> String {
+        let parent = directories[Int(file.parentDirIndex)].canonicalPath
+        return parent == "/" ? ("/" + file.name) : (parent + "/" + file.name)
+    }
+
+    /// Reconstructs the home-abbreviated display path (`~/…/file.ext`) lazily for `file`.
+    public func displayPath(for file: IndexedFile) -> String {
+        let parent = directories[Int(file.parentDirIndex)].displayPath
+        return parent == "/" ? ("/" + file.name) : (parent + "/" + file.name)
+    }
+}
+
+/// Connection state for the companion Tinycast binary file & folder index.
 public enum TinycastIndexStatus: Equatable, Sendable {
-    case connected(directoryCount: Int, updatedAt: Date?, indexPath: String)
+    case connected(directoryCount: Int, fileCount: Int, updatedAt: Date?, indexPath: String)
     case disabled(indexPath: String)
     case notFound(expectedPath: String)
     case incompatible(reason: String, indexPath: String)
@@ -221,14 +297,26 @@ public enum TinycastIndexStatus: Equatable, Sendable {
     }
 
     public var directoryCount: Int {
-        if case .connected(let count, _, _) = self { return count }
+        if case .connected(let dirs, _, _, _) = self { return dirs }
         return 0
+    }
+
+    public var fileCount: Int {
+        if case .connected(_, let files, _, _) = self { return files }
+        return 0
+    }
+
+    public var totalCount: Int {
+        directoryCount + fileCount
     }
 
     public var summaryText: String {
         switch self {
-        case .connected(let count, _, _):
-            return "Connected (\(count.formatted()) folders)"
+        case .connected(let dirs, let files, _, _):
+            if files > 0 {
+                return "Connected · \(dirs.formatted()) folders, \(files.formatted()) files"
+            }
+            return "Connected · \(dirs.formatted()) folders"
         case .disabled:
             return "Disabled"
         case .notFound:

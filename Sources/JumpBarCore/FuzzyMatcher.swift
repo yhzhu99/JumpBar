@@ -59,7 +59,7 @@ public enum FuzzyMatcher {
         )
     }
 
-    /// Reusable scratch buffers avoiding per-candidate heap allocations when scoring thousands of folders.
+    /// Reusable scratch buffers avoiding per-candidate heap allocations when scoring thousands of folders and files.
     public struct ScratchBuffer {
         var prevDP: [Double] = []
         var currDP: [Double] = []
@@ -67,6 +67,8 @@ public enum FuzzyMatcher {
         var currRun: [Int] = []
         var prevFirstZero: [Bool] = []
         var currFirstZero: [Bool] = []
+        var scalarLower: [UInt32] = []
+        var scalarOrig: [UInt32] = []
 
         public init() {}
 
@@ -80,6 +82,90 @@ public enum FuzzyMatcher {
                 currFirstZero = [Bool](repeating: false, count: capacity)
             }
         }
+    }
+
+    @inline(__always)
+    private static func exactMatchScore(length: Int, isBasename: Bool) -> Double {
+        // Strictly dominates any longer non-exact DP subsequence match of the same query length.
+        let base = 160.0 + Double(length) * 48.0
+        return base + (isBasename ? 60.0 : 0.0)
+    }
+
+    /// Zero-allocation basename-only ASCII score helper used when scanning 57,000+ file names.
+    public static func fastScoreBasenameASCII(
+        queryBytes: [UInt8],
+        name: String,
+        scratch: inout ScratchBuffer
+    ) -> Double? {
+        guard let ns = scoreASCIIScoreOnly(query: queryBytes, target: name, isBasename: true, scratch: &scratch) else {
+            return nil
+        }
+        return ns + 42.0
+    }
+
+    /// Zero-allocation basename-only Unicode scalar score helper for CJK / accented queries.
+    public static func fastScoreBasenameUnicode(
+        queryScalars: [UInt32],
+        name: String,
+        scratch: inout ScratchBuffer
+    ) -> Double? {
+        guard let ns = scoreUnicodeScalarsOnly(query: queryScalars, target: name, isBasename: true, scratch: &scratch) else {
+            return nil
+        }
+        return ns + 42.0
+    }
+
+    /// Zero-allocation Unicode scalar score-only helper for CJK / accented directory & path queries.
+    public static func fastScoreUnicode(
+        lowerTokenScalars: [[UInt32]],
+        hasSlashToken: Bool,
+        name: String,
+        displayPath: String,
+        scratch: inout ScratchBuffer
+    ) -> Double? {
+        if lowerTokenScalars.count == 1 {
+            return fastScoreSingleUnicode(
+                queryScalars: lowerTokenScalars[0],
+                containsSlash: hasSlashToken,
+                name: name,
+                displayPath: displayPath,
+                scratch: &scratch
+            )
+        }
+        var totalScore: Double = 0
+        for tokenScalars in lowerTokenScalars {
+            let containsSlash = tokenScalars.contains(0x2F)
+            guard let s = fastScoreSingleUnicode(
+                queryScalars: tokenScalars,
+                containsSlash: containsSlash,
+                name: name,
+                displayPath: displayPath,
+                scratch: &scratch
+            ) else {
+                return nil
+            }
+            totalScore += s
+        }
+        return totalScore / Double(lowerTokenScalars.count) + Double(lowerTokenScalars.count - 1) * 8.0
+    }
+
+    private static func fastScoreSingleUnicode(
+        queryScalars: [UInt32],
+        containsSlash: Bool,
+        name: String,
+        displayPath: String,
+        scratch: inout ScratchBuffer
+    ) -> Double? {
+        guard !queryScalars.isEmpty else { return nil }
+        var bestNameScore: Double?
+        if !containsSlash, let ns = scoreUnicodeScalarsOnly(query: queryScalars, target: name, isBasename: true, scratch: &scratch) {
+            bestNameScore = ns + 42.0
+        }
+        let pathScore = scoreUnicodeScalarsOnly(query: queryScalars, target: displayPath, isBasename: false, scratch: &scratch)
+        if let ns = bestNameScore, let ps = pathScore {
+            return max(ns, ps)
+        }
+        return bestNameScore ?? pathScore
     }
 
     /// Ultra-fast score-only path used to pre-rank thousands of Tinycast directories before computing
@@ -347,7 +433,7 @@ public enum FuzzyMatcher {
                 }
             }
             guard matched else { return nil }
-            if tCount == 1 { return 220.0 + (isBasename ? 30.0 : 0.0) }
+            if tCount == 1 { return exactMatchScore(length: 1, isBasename: isBasename) }
             return best - Double(tCount - 1) * (isBasename ? 0.35 : 0.08)
         }
 
@@ -360,7 +446,7 @@ public enum FuzzyMatcher {
         guard qi == qCount else { return nil }
 
         if qCount == tCount {
-            return 220.0 + (isBasename ? 30.0 : 0.0)
+            return exactMatchScore(length: qCount, isBasename: isBasename)
         }
 
         var lastSlash = -1
@@ -371,109 +457,134 @@ public enum FuzzyMatcher {
         scratch.prepare(capacity: tCount)
         let negInf = -1e9
         let q0 = query[0]
-        for t in 0..<tCount {
-            let c = tBuf[t]
-            if asciiLower(c) == q0 {
-                let prevByte: UInt8 = (t > 0) ? tBuf[t - 1] : 0
-                let b = asciiBoundaryBonus(at: t, byte: c, prev: prevByte, isBasename: isBasename, lastSlash: lastSlash)
-                scratch.prevDP[t] = 12.0 + b - Double(t) * (isBasename ? 0.6 : 0.15)
-                scratch.prevRun[t] = 1
-                scratch.prevFirstZero[t] = (t == 0)
-            } else {
-                scratch.prevDP[t] = negInf
-                scratch.prevRun[t] = 0
-                scratch.prevFirstZero[t] = false
-            }
-        }
-
         let gapWeight = isBasename ? 1.2 : 0.45
 
-        for q in 1..<qCount {
-            let qc = query[q]
-            for i in 0..<tCount {
-                scratch.currDP[i] = negInf
-                scratch.currRun[i] = 0
-                scratch.currFirstZero[i] = false
-            }
+        return scratch.prevDP.withUnsafeMutableBufferPointer { pDP0 in
+            scratch.currDP.withUnsafeMutableBufferPointer { cDP0 in
+                scratch.prevRun.withUnsafeMutableBufferPointer { pRun0 in
+                    scratch.currRun.withUnsafeMutableBufferPointer { cRun0 in
+                        scratch.prevFirstZero.withUnsafeMutableBufferPointer { pFZ0 in
+                            scratch.currFirstZero.withUnsafeMutableBufferPointer { cFZ0 in
+                                var prevDP = pDP0
+                                var currDP = cDP0
+                                var prevRun = pRun0
+                                var currRun = cRun0
+                                var prevFZ = pFZ0
+                                var currFZ = cFZ0
 
-            var bestPrevScore = negInf
-            var bestPrevT = -1
+                                var firstValid = tCount
+                                for t in 0..<tCount {
+                                    let c = tBuf[t]
+                                    if asciiLower(c) == q0 {
+                                        if t < firstValid { firstValid = t }
+                                        let prevByte: UInt8 = (t > 0) ? tBuf[t - 1] : 0
+                                        let b = asciiBoundaryBonus(at: t, byte: c, prev: prevByte, isBasename: isBasename, lastSlash: lastSlash)
+                                        prevDP[t] = 12.0 + b - Double(t) * (isBasename ? 0.6 : 0.15)
+                                        prevRun[t] = 1
+                                        prevFZ[t] = (t == 0)
+                                    } else {
+                                        prevDP[t] = negInf
+                                        prevRun[t] = 0
+                                        prevFZ[t] = false
+                                    }
+                                }
 
-            for t in q..<tCount {
-                let candPrevT = t - 1
-                if scratch.prevDP[candPrevT] > bestPrevScore {
-                    bestPrevScore = scratch.prevDP[candPrevT]
-                    bestPrevT = candPrevT
-                }
+                                for q in 1..<qCount {
+                                    let qc = query[q]
+                                    let rowStart = firstValid + 1
+                                    if rowStart >= tCount { return nil }
+                                    for i in 0..<rowStart {
+                                        currDP[i] = negInf
+                                    }
 
-                guard asciiLower(tBuf[t]) == qc else { continue }
+                                    var bestGapAdj = negInf
+                                    var bestGapT = -1
+                                    var nextFirstValid = tCount
 
-                let prevByte: UInt8 = (t > 0) ? tBuf[t - 1] : 0
-                let b = asciiBoundaryBonus(at: t, byte: tBuf[t], prev: prevByte, isBasename: isBasename, lastSlash: lastSlash)
+                                    for t in rowStart..<tCount {
+                                        let candGapT = t - 2
+                                        if candGapT >= firstValid {
+                                            let prevVal = prevDP[candGapT]
+                                            if prevVal > negInf {
+                                                let adj = prevVal + Double(candGapT) * gapWeight
+                                                if adj > bestGapAdj {
+                                                    bestGapAdj = adj
+                                                    bestGapT = candGapT
+                                                }
+                                            }
+                                        }
 
-                var bestHere = negInf
-                var chosenRun = 1
-                var chosenFirstZero = false
+                                        let c = tBuf[t]
+                                        if asciiLower(c) != qc {
+                                            currDP[t] = negInf
+                                            continue
+                                        }
 
-                if scratch.prevDP[t - 1] > negInf {
-                    let nextRun = scratch.prevRun[t - 1] + 1
-                    let consecBonus = 14.0 + Double(min(nextRun, 6)) * 3.0
-                    let s = scratch.prevDP[t - 1] + 10.0 + consecBonus + b * 0.5
-                    if s > bestHere {
-                        bestHere = s
-                        chosenRun = nextRun
-                        chosenFirstZero = scratch.prevFirstZero[t - 1]
-                    }
-                }
+                                        let prevByte = tBuf[t - 1]
+                                        let b = asciiBoundaryBonus(at: t, byte: c, prev: prevByte, isBasename: isBasename, lastSlash: lastSlash)
 
-                if bestPrevT >= 0 && bestPrevT < t - 1 {
-                    let gap = t - bestPrevT - 1
-                    let s = bestPrevScore + 10.0 + b - Double(gap) * gapWeight
-                    if s > bestHere {
-                        bestHere = s
-                        chosenRun = 1
-                        chosenFirstZero = scratch.prevFirstZero[bestPrevT]
-                    }
-                }
+                                        var bestHere = negInf
+                                        var chosenRun = 1
+                                        var chosenFirstZero = false
 
-                if bestPrevT >= 0 && t > q {
-                    let scanStart = max(q - 1, t - 12)
-                    for pt in scanStart..<(t - 1) where scratch.prevDP[pt] > negInf {
-                        let gap = t - pt - 1
-                        let s = scratch.prevDP[pt] + 10.0 + b - Double(gap) * gapWeight
-                        if s > bestHere {
-                            bestHere = s
-                            chosenRun = 1
-                            chosenFirstZero = scratch.prevFirstZero[pt]
+                                        let consecPrev = prevDP[t - 1]
+                                        if consecPrev > negInf {
+                                            let nextRun = prevRun[t - 1] + 1
+                                            let consecBonus = 14.0 + Double(min(nextRun, 6)) * 3.0
+                                            let s = consecPrev + 10.0 + consecBonus + b * 0.5
+                                            if s > bestHere {
+                                                bestHere = s
+                                                chosenRun = nextRun
+                                                chosenFirstZero = prevFZ[t - 1]
+                                            }
+                                        }
+
+                                        if bestGapT >= 0 {
+                                            let s = bestGapAdj + 10.0 + b - Double(t - 1) * gapWeight
+                                            if s > bestHere {
+                                                bestHere = s
+                                                chosenRun = 1
+                                                chosenFirstZero = prevFZ[bestGapT]
+                                            }
+                                        }
+
+                                        currDP[t] = bestHere
+                                        currRun[t] = chosenRun
+                                        currFZ[t] = chosenFirstZero
+                                        if bestHere > negInf && t < nextFirstValid {
+                                            nextFirstValid = t
+                                        }
+                                    }
+
+                                    firstValid = nextFirstValid
+                                    swap(&prevDP, &currDP)
+                                    swap(&prevRun, &currRun)
+                                    swap(&prevFZ, &currFZ)
+                                }
+
+                                guard firstValid < tCount else { return nil }
+                                var finalScore = negInf
+                                var startedAtZero = false
+                                for t in firstValid..<tCount {
+                                    let val = prevDP[t]
+                                    if val > finalScore {
+                                        finalScore = val
+                                        startedAtZero = prevFZ[t]
+                                    }
+                                }
+                                guard finalScore > negInf / 2 else { return nil }
+
+                                if startedAtZero {
+                                    finalScore += isBasename ? 24.0 : 8.0
+                                }
+                                finalScore -= Double(tCount - qCount) * (isBasename ? 0.35 : 0.08)
+                                return finalScore
+                            }
                         }
                     }
                 }
-
-                scratch.currDP[t] = bestHere
-                scratch.currRun[t] = chosenRun
-                scratch.currFirstZero[t] = chosenFirstZero
-            }
-
-            swap(&scratch.prevDP, &scratch.currDP)
-            swap(&scratch.prevRun, &scratch.currRun)
-            swap(&scratch.prevFirstZero, &scratch.currFirstZero)
-        }
-
-        var finalScore = negInf
-        var startedAtZero = false
-        for t in (qCount - 1)..<tCount {
-            if scratch.prevDP[t] > finalScore {
-                finalScore = scratch.prevDP[t]
-                startedAtZero = scratch.prevFirstZero[t]
             }
         }
-        guard finalScore > negInf / 2 else { return nil }
-
-        if startedAtZero {
-            finalScore += isBasename ? 24.0 : 8.0
-        }
-        finalScore -= Double(tCount - qCount) * (isBasename ? 0.35 : 0.08)
-        return finalScore
     }
 
     /// Flat 1D ASCII scorer returning optimal matched character indices for UI highlights.
@@ -512,7 +623,7 @@ public enum FuzzyMatcher {
                     }
                 }
                 guard bestIndex >= 0 else { return nil }
-                if tCount == 1 { return (220.0 + (isBasename ? 30.0 : 0.0), [0]) }
+                if tCount == 1 { return (exactMatchScore(length: 1, isBasename: isBasename), [0]) }
                 return (bestScore - Double(tCount - 1) * (isBasename ? 0.35 : 0.08), [bestIndex])
             }
 
@@ -525,7 +636,7 @@ public enum FuzzyMatcher {
             guard qi == qCount else { return nil }
 
             if qCount == tCount {
-                return (220.0 + (isBasename ? 30.0 : 0.0), Array(0..<tCount))
+                return (exactMatchScore(length: qCount, isBasename: isBasename), Array(0..<tCount))
             }
 
             var lastSlash = -1
@@ -553,22 +664,32 @@ public enum FuzzyMatcher {
             for q in 1..<qCount {
                 let qc = query[q]
                 let rowOffset = q * tCount
-                for i in 0..<tCount {
+                for i in 0..<q {
                     currDP[i] = negInf
                     currRun[i] = 0
                 }
 
-                var bestPrevScore = negInf
-                var bestPrevT = -1
+                var bestGapAdj = negInf
+                var bestGapT = -1
 
                 for t in q..<tCount {
-                    let candPrevT = t - 1
-                    if prevDP[candPrevT] > bestPrevScore {
-                        bestPrevScore = prevDP[candPrevT]
-                        bestPrevT = candPrevT
+                    let candGapT = t - 2
+                    if candGapT >= q - 1 {
+                        let prevVal = prevDP[candGapT]
+                        if prevVal > negInf {
+                            let adj = prevVal + Double(candGapT) * gapWeight
+                            if adj > bestGapAdj {
+                                bestGapAdj = adj
+                                bestGapT = candGapT
+                            }
+                        }
                     }
 
-                    guard asciiLower(tBuf[t]) == qc else { continue }
+                    guard asciiLower(tBuf[t]) == qc else {
+                        currDP[t] = negInf
+                        currRun[t] = 0
+                        continue
+                    }
 
                     let prevByte: UInt8 = (t > 0) ? tBuf[t - 1] : 0
                     let b = asciiBoundaryBonus(at: t, byte: tBuf[t], prev: prevByte, isBasename: isBasename, lastSlash: lastSlash)
@@ -588,26 +709,12 @@ public enum FuzzyMatcher {
                         }
                     }
 
-                    if bestPrevT >= 0 && bestPrevT < t - 1 {
-                        let gap = t - bestPrevT - 1
-                        let s = bestPrevScore + 10.0 + b - Double(gap) * gapWeight
+                    if bestGapT >= 0 {
+                        let s = bestGapAdj + 10.0 + b - Double(t - 1) * gapWeight
                         if s > bestHere {
                             bestHere = s
-                            chosenPrev = bestPrevT
+                            chosenPrev = bestGapT
                             chosenRun = 1
-                        }
-                    }
-
-                    if bestPrevT >= 0 && t > q {
-                        let scanStart = max(q - 1, t - 16)
-                        for pt in scanStart..<(t - 1) where prevDP[pt] > negInf {
-                            let gap = t - pt - 1
-                            let s = prevDP[pt] + 10.0 + b - Double(gap) * gapWeight
-                            if s > bestHere {
-                                bestHere = s
-                                chosenPrev = pt
-                                chosenRun = 1
-                            }
                         }
                     }
 
@@ -645,7 +752,182 @@ public enum FuzzyMatcher {
         }
     }
 
-    // MARK: - Unicode Fallback (Flat 1D Buffers)
+    // MARK: - Unicode Fallback (Zero-Alloc Scalar Fast Scorer + Flat 1D Highlight Scorer)
+
+    @inline(__always)
+    private static func scalarLower(_ v: UInt32) -> UInt32 {
+        if v >= 65 && v <= 90 { return v &+ 32 }
+        if v >= 0xC0 && v <= 0xDE && v != 0xD7 { return v &+ 32 }
+        return v
+    }
+
+    @inline(__always)
+    private static func scalarBoundaryBonus(at i: Int, scalar c: UInt32, prev: UInt32, isBasename: Bool, lastSlash: Int) -> Double {
+        var bonus = 0.0
+        if i == 0 {
+            bonus = 20.0
+        } else if prev == 0x2F {
+            bonus = 24.0
+        } else if prev == 0x2D || prev == 0x5F || prev == 0x20 || prev == 0x2E {
+            bonus = 16.0
+        } else if (c >= 65 && c <= 90) && (prev >= 97 && prev <= 122) {
+            bonus = 15.0
+        } else if (c >= 48 && c <= 57) && !(prev >= 48 && prev <= 57) {
+            bonus = 10.0
+        }
+        if !isBasename && i > lastSlash {
+            bonus += 6.0
+        }
+        return bonus
+    }
+
+    private static func scoreUnicodeScalarsOnly(
+        query: [UInt32],
+        target: String,
+        isBasename: Bool,
+        scratch: inout ScratchBuffer
+    ) -> Double? {
+        let qCount = query.count
+        guard qCount > 0 else { return nil }
+
+        scratch.scalarOrig.removeAll(keepingCapacity: true)
+        scratch.scalarLower.removeAll(keepingCapacity: true)
+        var lastSlash = -1
+        var idx = 0
+        for sc in target.unicodeScalars {
+            let v = sc.value
+            if !isBasename && v == 0x2F { lastSlash = idx }
+            scratch.scalarOrig.append(v)
+            scratch.scalarLower.append(scalarLower(v))
+            idx += 1
+        }
+
+        let tCount = scratch.scalarLower.count
+        guard qCount <= tCount else { return nil }
+
+        // Fast linear subsequence gate
+        var qi = 0
+        for ti in 0..<tCount where scratch.scalarLower[ti] == query[qi] {
+            qi += 1
+            if qi == qCount { break }
+        }
+        guard qi == qCount else { return nil }
+
+        if qCount == tCount {
+            return exactMatchScore(length: qCount, isBasename: isBasename)
+        }
+
+        if qCount == 1 {
+            let q0 = query[0]
+            var best = -1e9
+            for t in 0..<tCount where scratch.scalarLower[t] == q0 {
+                let prev: UInt32 = (t > 0) ? scratch.scalarOrig[t - 1] : 0
+                let b = scalarBoundaryBonus(at: t, scalar: scratch.scalarOrig[t], prev: prev, isBasename: isBasename, lastSlash: lastSlash)
+                var s = 12.0 + b - Double(t) * (isBasename ? 0.6 : 0.15)
+                if t == 0 { s += isBasename ? 24.0 : 8.0 }
+                if s > best { best = s }
+            }
+            return best - Double(tCount - 1) * (isBasename ? 0.35 : 0.08)
+        }
+
+        scratch.prepare(capacity: tCount)
+        let negInf = -1e9
+        let q0 = query[0]
+        for t in 0..<tCount {
+            if scratch.scalarLower[t] == q0 {
+                let prev: UInt32 = (t > 0) ? scratch.scalarOrig[t - 1] : 0
+                let b = scalarBoundaryBonus(at: t, scalar: scratch.scalarOrig[t], prev: prev, isBasename: isBasename, lastSlash: lastSlash)
+                scratch.prevDP[t] = 12.0 + b - Double(t) * (isBasename ? 0.6 : 0.15)
+                scratch.prevRun[t] = 1
+                scratch.prevFirstZero[t] = (t == 0)
+            } else {
+                scratch.prevDP[t] = negInf
+                scratch.prevRun[t] = 0
+                scratch.prevFirstZero[t] = false
+            }
+        }
+
+        let gapWeight = isBasename ? 1.2 : 0.45
+        for q in 1..<qCount {
+            let qc = query[q]
+            for i in 0..<q {
+                scratch.currDP[i] = negInf
+                scratch.currRun[i] = 0
+                scratch.currFirstZero[i] = false
+            }
+            var bestGapAdj = negInf
+            var bestGapT = -1
+
+            for t in q..<tCount {
+                let candGapT = t - 2
+                if candGapT >= q - 1 {
+                    let prevVal = scratch.prevDP[candGapT]
+                    if prevVal > negInf {
+                        let adj = prevVal + Double(candGapT) * gapWeight
+                        if adj > bestGapAdj {
+                            bestGapAdj = adj
+                            bestGapT = candGapT
+                        }
+                    }
+                }
+                guard scratch.scalarLower[t] == qc else {
+                    scratch.currDP[t] = negInf
+                    scratch.currRun[t] = 0
+                    scratch.currFirstZero[t] = false
+                    continue
+                }
+
+                let prev: UInt32 = (t > 0) ? scratch.scalarOrig[t - 1] : 0
+                let b = scalarBoundaryBonus(at: t, scalar: scratch.scalarOrig[t], prev: prev, isBasename: isBasename, lastSlash: lastSlash)
+
+                var bestHere = negInf
+                var chosenRun = 1
+                var chosenFirstZero = false
+
+                if scratch.prevDP[t - 1] > negInf {
+                    let nextRun = scratch.prevRun[t - 1] + 1
+                    let consecBonus = 14.0 + Double(min(nextRun, 6)) * 3.0
+                    let s = scratch.prevDP[t - 1] + 10.0 + consecBonus + b * 0.5
+                    if s > bestHere {
+                        bestHere = s
+                        chosenRun = nextRun
+                        chosenFirstZero = scratch.prevFirstZero[t - 1]
+                    }
+                }
+                if bestGapT >= 0 {
+                    let s = bestGapAdj + 10.0 + b - Double(t - 1) * gapWeight
+                    if s > bestHere {
+                        bestHere = s
+                        chosenRun = 1
+                        chosenFirstZero = scratch.prevFirstZero[bestGapT]
+                    }
+                }
+
+                scratch.currDP[t] = bestHere
+                scratch.currRun[t] = chosenRun
+                scratch.currFirstZero[t] = chosenFirstZero
+            }
+
+            swap(&scratch.prevDP, &scratch.currDP)
+            swap(&scratch.prevRun, &scratch.currRun)
+            swap(&scratch.prevFirstZero, &scratch.currFirstZero)
+        }
+
+        var finalScore = negInf
+        var startedAtZero = false
+        for t in (qCount - 1)..<tCount {
+            if scratch.prevDP[t] > finalScore {
+                finalScore = scratch.prevDP[t]
+                startedAtZero = scratch.prevFirstZero[t]
+            }
+        }
+        guard finalScore > negInf / 2 else { return nil }
+        if startedAtZero {
+            finalScore += isBasename ? 24.0 : 8.0
+        }
+        finalScore -= Double(tCount - qCount) * (isBasename ? 0.35 : 0.08)
+        return finalScore
+    }
 
     private static func scoreUnicodeString(
         queryChars: [Character],
@@ -667,7 +949,7 @@ public enum FuzzyMatcher {
         guard qi == qCount else { return nil }
 
         if qCount == tCount {
-            return (score: 220.0 + (isBasename ? 30.0 : 0.0), indices: Array(0..<tCount))
+            return (score: exactMatchScore(length: qCount, isBasename: isBasename), indices: Array(0..<tCount))
         }
 
         var lastSlashIndex = -1
@@ -729,21 +1011,31 @@ public enum FuzzyMatcher {
         for q in 1..<qCount {
             let qc = queryChars[q]
             let rowOffset = q * tCount
-            for i in 0..<tCount {
+            for i in 0..<q {
                 currDP[i] = negInf
                 currRun[i] = 0
             }
 
-            var bestPrevScore = negInf
-            var bestPrevT = -1
+            var bestGapAdj = negInf
+            var bestGapT = -1
 
             for t in q..<tCount {
-                let candPrevT = t - 1
-                if prevDP[candPrevT] > bestPrevScore {
-                    bestPrevScore = prevDP[candPrevT]
-                    bestPrevT = candPrevT
+                let candGapT = t - 2
+                if candGapT >= q - 1 {
+                    let prevVal = prevDP[candGapT]
+                    if prevVal > negInf {
+                        let adj = prevVal + Double(candGapT) * gapWeight
+                        if adj > bestGapAdj {
+                            bestGapAdj = adj
+                            bestGapT = candGapT
+                        }
+                    }
                 }
-                guard lowerChars[t] == qc else { continue }
+                guard lowerChars[t] == qc else {
+                    currDP[t] = negInf
+                    currRun[t] = 0
+                    continue
+                }
 
                 var bestHere = negInf
                 var chosenPrev = -1
@@ -760,26 +1052,12 @@ public enum FuzzyMatcher {
                     }
                 }
 
-                if bestPrevT >= 0 && bestPrevT < t - 1 {
-                    let gap = t - bestPrevT - 1
-                    let s = bestPrevScore + 10.0 + boundaryBonus[t] - Double(gap) * gapWeight
+                if bestGapT >= 0 {
+                    let s = bestGapAdj + 10.0 + boundaryBonus[t] - Double(t - 1) * gapWeight
                     if s > bestHere {
                         bestHere = s
-                        chosenPrev = bestPrevT
+                        chosenPrev = bestGapT
                         chosenRun = 1
-                    }
-                }
-
-                if bestPrevT >= 0 && t > q {
-                    let scanStart = max(q - 1, t - 16)
-                    for pt in scanStart..<(t - 1) where prevDP[pt] > negInf {
-                        let gap = t - pt - 1
-                        let s = prevDP[pt] + 10.0 + boundaryBonus[t] - Double(gap) * gapWeight
-                        if s > bestHere {
-                            bestHere = s
-                            chosenPrev = pt
-                            chosenRun = 1
-                        }
                     }
                 }
 

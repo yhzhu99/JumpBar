@@ -65,55 +65,35 @@ public struct TinycastIndexHeader: Equatable, Sendable {
     }
 }
 
-/// Decoded snapshot containing only directory entries extracted from Tinycast's `FileIndex/index.bin`.
+/// Decoded snapshot containing BOTH directories and files extracted from Tinycast's `FileIndex/index.bin`.
 public struct TinycastParsedIndex: Equatable, Sendable {
     public let header: TinycastIndexHeader
-    public let directories: [IndexedDirectory]
+    public let index: TinycastIndexSnapshot
 
-    public init(header: TinycastIndexHeader, directories: [IndexedDirectory]) {
+    public var directories: [IndexedDirectory] { index.directories }
+    public var files: [IndexedFile] { index.files }
+
+    public init(header: TinycastIndexHeader, index: TinycastIndexSnapshot) {
         self.header = header
-        self.directories = directories
+        self.index = index
     }
 }
 
 /// Clean, bounds-checked, read-only Swift decoder for Tinycast's `FileIndex/index.bin` (`TCFIDX01` v2).
 ///
-/// Binary layout (all multi-byte fields little-endian; every section padded to 8-byte alignment):
-/// - Header (96 bytes):
-///   - `0..<8`:   ASCII magic `"TCFIDX01"`
-///   - `8..<12`:  `version` (`UInt32`, currently `2`)
-///   - `12..<16`: `rootCount` (`UInt32`)
-///   - `16..<24`: `nodeCount` (`UInt64`, N)
-///   - `24..<32`: `directoryCount` (`UInt64`, A)
-///   - `32..<40`: `nonEmptyDirectoryCount` (`UInt64`, B)
-///   - `40..<48`: `nameCount` (`UInt64`, C)
-///   - `48..<56`: `stringBlobSize` (`UInt64`, S)
-///   - `56..<64`: `lastFSEventID` (`UInt64`)
-///   - `64..<72`: `configHash` (`UInt64`)
-///   - `72..<80`: `updatedAtTimestamp` (`Double`, Unix epoch seconds)
-///   - `80..<96`: reserved padding
-/// - Sections starting at offset 96 (each padded to `align8`):
-///   1. `nameIDs[N]` (`UInt32`)
-///   2. `mtimes[N]` (`UInt32`)
-///   3. `flags[N]` (`UInt8`)
-///   4. `isDirBitset[ceil(N/64)]` (`UInt64`)
-///   5. `dirRankPrefix[ceil(N/64)]` (`UInt32`)
-///   6. `firstChild[A]` (`UInt32`)
-///   7. `childCount[A]` (`UInt32`)
-///   8. `subtreeEnd[A]` (`UInt32`)
-///   9. `nonEmptyChildStarts[B]` (`UInt32`)
-///  10. `nonEmptyDirNodeIDs[B]` (`UInt32`)
-///  11. `nameEndOffsets[C]` (`UInt32`)
-///  12. `nameMetadata[C]` (`UInt64`)
-///  13. `stringBlob[S]` (`UInt8`, UTF-8)
+/// Extracts ALL directories AND files in one single cache-friendly pass:
+/// - Directories (~7.8k) store pre-normalized paths and lowercase UTF-8 display paths.
+/// - Files (~57.9k) store compact `(parentDirIndex, name, lowerNameOffset, lowerNameLength, mtime)`
+///   plus a single contiguous UTF-8 lowercase filename arena so full paths are materialized lazily
+///   only for matched top candidates (zero eager full-path string allocations for 57k+ files!).
 public enum TinycastIndexReader {
     public static let magicBytes: [UInt8] = Array("TCFIDX01".utf8)
     public static let headerSize = 96
     public static let supportedVersion: UInt32 = 2
     private static let maxTraversalDepth = 128
 
-    /// Parses directory entries from raw `index.bin` bytes with strict bounds checking.
-    public static func parseDirectories(
+    /// Parses both directories and files from raw `index.bin` bytes with strict bounds checking.
+    public static func parseIndex(
         from data: Data,
         homeDirectory: String = NSHomeDirectory()
     ) throws -> TinycastParsedIndex {
@@ -191,7 +171,7 @@ public enum TinycastIndexReader {
             )
 
             if nodeCount == 0 || dirCount == 0 || rootCount == 0 {
-                return TinycastParsedIndex(header: header, directories: [])
+                return TinycastParsedIndex(header: header, index: .empty)
             }
 
             // 2. Compute and validate all section offsets with overflow protection
@@ -210,8 +190,6 @@ public enum TinycastIndexReader {
                 }
                 let (alignedEnd, alignOverflow) = align8Checked(unalignedEnd)
                 guard !alignOverflow, alignedEnd <= totalSize else {
-                    // Allow the final section to omit trailing alignment padding if unalignedEnd <= totalSize,
-                    // while interior sections must have full aligned room.
                     if section == "stringBlob" && unalignedEnd <= totalSize {
                         cursor = unalignedEnd
                         return start
@@ -236,8 +214,10 @@ public enum TinycastIndexReader {
             _ = try advance(count: nameCount, stride: 8, section: "nameMetadata")
             let stringBlobOff = try advance(count: stringBlobSize, stride: 1, section: "stringBlob")
 
+            let blobBase = base.advanced(by: stringBlobOff).assumingMemoryBound(to: UInt8.self)
+
             // 3. Helper closures with full bounds checks
-            func readName(nameID: Int) throws -> String {
+            func readNameSlice(nameID: Int) throws -> (start: Int, count: Int) {
                 guard nameID >= 0 && nameID < nameCount else {
                     throw TinycastIndexError.outOfBoundsReference("nameID \(nameID) >= \(nameCount)")
                 }
@@ -248,14 +228,14 @@ public enum TinycastIndexReader {
                         "string slice \(startByte)..<\(endByte) exceeds blob \(stringBlobSize)"
                     )
                 }
-                if startByte == endByte {
-                    return ""
-                }
-                let slicePtr = UnsafeBufferPointer(
-                    start: base.advanced(by: stringBlobOff + startByte).assumingMemoryBound(to: UInt8.self),
-                    count: endByte - startByte
-                )
-                return String(decoding: slicePtr, as: UTF8.self)
+                return (startByte, endByte - startByte)
+            }
+
+            func readName(nameID: Int) throws -> String {
+                let slice = try readNameSlice(nameID: nameID)
+                guard slice.count > 0 else { return "" }
+                let ptr = UnsafeBufferPointer(start: blobBase.advanced(by: slice.start), count: slice.count)
+                return String(decoding: ptr, as: UTF8.self)
             }
 
             func isDirectory(nodeID: Int) -> Bool {
@@ -278,11 +258,18 @@ public enum TinycastIndexReader {
                 return idx
             }
 
-            // 4. Iterative DFS traversal over directories only (skips all file nodes).
-            // Resolve each root's canonical symlink target once so descendants inherit canonical paths
-            // with O(rootCount) syscalls and deduplicate cleanly against Finder/Favorites/zoxide.
+            // 4. Single-pass iterative DFS extracting BOTH directories (~7.8k) AND files (~57.9k).
+            //    Files reference their parent directory by Int32 index and share one contiguous
+            //    UTF-8 lowercase filename arena so full paths are built lazily only for top matches.
+            let estimatedFiles = max(0, nodeCount - dirCount)
             var directories: [IndexedDirectory] = []
             directories.reserveCapacity(dirCount)
+
+            var files: [IndexedFile] = []
+            files.reserveCapacity(estimatedFiles)
+
+            var fileLowerNameArena: [UInt8] = []
+            fileLowerNameArena.reserveCapacity(min(stringBlobSize * 2, estimatedFiles * 24))
 
             let normalizedHome = PathUtilities.normalizePath(homeDirectory, homeDirectory: homeDirectory)
             var visited = [Bool](repeating: false, count: nodeCount)
@@ -307,6 +294,7 @@ public enum TinycastIndexReader {
                 let curCanon = frame.canonicalPath
                 let mtime = TimeInterval(readUInt32LE(base, at: mtimesOff + nodeID * 4))
 
+                let currentDirArrayIndex = Int32(directories.count)
                 directories.append(
                     IndexedDirectory(
                         preNormalizedPath: curPath,
@@ -333,20 +321,76 @@ public enum TinycastIndexReader {
 
                 let basePrefix = (curPath == "/") ? "" : curPath
                 let canonPrefix = (curCanon == "/") ? "" : curCanon
+
                 for childID in stride(from: childEnd - 1, through: firstChild, by: -1) {
-                    guard isDirectory(nodeID: childID), !visited[childID] else { continue }
+                    guard !visited[childID] else { continue }
                     visited[childID] = true
+
                     let childNameID = Int(readUInt32LE(base, at: nameIDsOff + childID * 4))
-                    let childName = try readName(nameID: childNameID)
-                    guard !childName.isEmpty else { continue }
-                    let childPath = basePrefix + "/" + childName
-                    let childCanon = (canonPrefix == basePrefix) ? childPath : (canonPrefix + "/" + childName)
-                    stack.append((nodeID: childID, path: childPath, canonicalPath: childCanon, name: childName, depth: frame.depth + 1))
+                    let slice = try readNameSlice(nameID: childNameID)
+                    guard slice.count > 0 else { continue }
+
+                    let ptr = UnsafeBufferPointer(start: blobBase.advanced(by: slice.start), count: slice.count)
+                    let childName = String(decoding: ptr, as: UTF8.self)
+
+                    if isDirectory(nodeID: childID) {
+                        let childPath = basePrefix + "/" + childName
+                        let childCanon = (canonPrefix == basePrefix) ? childPath : (canonPrefix + "/" + childName)
+                        stack.append((
+                            nodeID: childID,
+                            path: childPath,
+                            canonicalPath: childCanon,
+                            name: childName,
+                            depth: frame.depth + 1
+                        ))
+                    } else {
+                        // Fast zero-Unicode-overhead ASCII lowercasing directly into contiguous arena.
+                        let lowerOff = Int32(fileLowerNameArena.count)
+                        var isPureASCII = true
+                        for i in 0..<slice.count {
+                            if ptr[i] >= 0x80 {
+                                isPureASCII = false
+                                break
+                            }
+                        }
+                        if isPureASCII {
+                            for i in 0..<slice.count {
+                                let b = ptr[i]
+                                fileLowerNameArena.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
+                            }
+                        } else {
+                            fileLowerNameArena.append(contentsOf: childName.lowercased().utf8)
+                        }
+                        let lowerLen = Int32(fileLowerNameArena.count) - lowerOff
+                        let fileMtime = TimeInterval(readUInt32LE(base, at: mtimesOff + childID * 4))
+                        files.append(
+                            IndexedFile(
+                                parentDirIndex: currentDirArrayIndex,
+                                name: childName,
+                                lowerNameOffset: lowerOff,
+                                lowerNameLength: lowerLen,
+                                modifiedAt: fileMtime
+                            )
+                        )
+                    }
                 }
             }
 
-            return TinycastParsedIndex(header: header, directories: directories)
+            let snapshot = TinycastIndexSnapshot(
+                directories: directories,
+                files: files,
+                fileLowerNameArena: fileLowerNameArena
+            )
+            return TinycastParsedIndex(header: header, index: snapshot)
         }
+    }
+
+    /// Convenience alias for callers expecting `parseDirectories(from:homeDirectory:)`.
+    public static func parseDirectories(
+        from data: Data,
+        homeDirectory: String = NSHomeDirectory()
+    ) throws -> TinycastParsedIndex {
+        try parseIndex(from: data, homeDirectory: homeDirectory)
     }
 
     @inline(__always)
@@ -375,7 +419,7 @@ public enum TinycastIndexReader {
     }
 }
 
-/// Thread-safe, lazy-reloading provider over Tinycast's `FileIndex/index.bin`.
+/// Thread-safe, lazy-reloading provider over Tinycast's `FileIndex/index.bin` (both folders and files).
 ///
 /// Performs zero background disk crawling. Only inspects file `mtime` and `size` on demand
 /// (throttled) and parses `index.bin` read-only off the main thread when the file changes.
@@ -386,15 +430,13 @@ public final class TinycastIndexStore: @unchecked Sendable {
         let fileSize: UInt64
     }
 
-    /// Fast state lock: held only for in-memory snapshot reads and commits so `snapshot()` never blocks on I/O.
     private let stateLock = NSLock()
-    /// Serializes disk reads/parses so concurrent cold-start calls never run duplicate parses.
     private let loadLock = NSLock()
 
     private let homeDirectory: String
     private let minStatInterval: TimeInterval
 
-    private var cachedDirectories: [IndexedDirectory] = []
+    private var cachedIndex: TinycastIndexSnapshot = .empty
     private var cachedFingerprint: FileFingerprint?
     private var cachedStatus: TinycastIndexStatus
     private var lastStatTime: Date = .distantPast
@@ -430,11 +472,11 @@ public final class TinycastIndexStore: @unchecked Sendable {
             self.enabled = enabled
             self.indexPath = normalized
             if !enabled {
-                self.cachedDirectories = []
+                self.cachedIndex = .empty
                 self.cachedFingerprint = nil
                 self.cachedStatus = .disabled(indexPath: normalized)
             } else {
-                self.cachedDirectories = []
+                self.cachedIndex = .empty
                 self.cachedFingerprint = nil
                 self.lastStatTime = .distantPast
                 self.cachedStatus = .notFound(expectedPath: normalized)
@@ -442,10 +484,10 @@ public final class TinycastIndexStore: @unchecked Sendable {
         }
     }
 
-    /// Instant in-memory snapshot of currently loaded Tinycast directories (non-blocking).
-    public func snapshot() -> (directories: [IndexedDirectory], status: TinycastIndexStatus) {
+    /// Instant in-memory snapshot of currently loaded Tinycast folders & files (non-blocking).
+    public func snapshot() -> (index: TinycastIndexSnapshot, status: TinycastIndexStatus) {
         stateLock.withLock {
-            (cachedDirectories, cachedStatus)
+            (cachedIndex, cachedStatus)
         }
     }
 
@@ -453,7 +495,6 @@ public final class TinycastIndexStore: @unchecked Sendable {
     /// Deduplicates concurrent parses via `loadLock` and validates `configGeneration` before committing.
     @discardableResult
     public func refreshIfNeeded(force: Bool = false) -> TinycastIndexStatus {
-        // Fast check without acquiring loadLock when already throttled or disabled.
         let quickResult: TinycastIndexStatus? = stateLock.withLock {
             if !enabled {
                 cachedStatus = .disabled(indexPath: indexPath)
@@ -495,7 +536,7 @@ public final class TinycastIndexStore: @unchecked Sendable {
         let fm = FileManager.default
 
         func commitIfCurrent(
-            directories: [IndexedDirectory],
+            index: TinycastIndexSnapshot,
             fingerprint: FileFingerprint?,
             status: TinycastIndexStatus
         ) -> TinycastIndexStatus {
@@ -503,7 +544,7 @@ public final class TinycastIndexStore: @unchecked Sendable {
                 guard self.configGeneration == startGen, self.enabled, self.indexPath == path else {
                     return self.cachedStatus
                 }
-                self.cachedDirectories = directories
+                self.cachedIndex = index
                 self.cachedFingerprint = fingerprint
                 self.cachedStatus = status
                 return status
@@ -511,7 +552,7 @@ public final class TinycastIndexStore: @unchecked Sendable {
         }
 
         guard fm.fileExists(atPath: path) else {
-            return commitIfCurrent(directories: [], fingerprint: nil, status: .notFound(expectedPath: path))
+            return commitIfCurrent(index: .empty, fingerprint: nil, status: .notFound(expectedPath: path))
         }
 
         let attrs: [FileAttributeKey: Any]
@@ -519,7 +560,7 @@ public final class TinycastIndexStore: @unchecked Sendable {
             attrs = try fm.attributesOfItem(atPath: path)
         } catch {
             return commitIfCurrent(
-                directories: [],
+                index: .empty,
                 fingerprint: nil,
                 status: .incompatible(reason: error.localizedDescription, indexPath: path)
             )
@@ -535,22 +576,23 @@ public final class TinycastIndexStore: @unchecked Sendable {
 
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])
-            let parsed = try TinycastIndexReader.parseDirectories(from: data, homeDirectory: homeDirectory)
+            let parsed = try TinycastIndexReader.parseIndex(from: data, homeDirectory: homeDirectory)
             let status = TinycastIndexStatus.connected(
-                directoryCount: parsed.directories.count,
+                directoryCount: parsed.index.directories.count,
+                fileCount: parsed.index.files.count,
                 updatedAt: parsed.header.updatedAt ?? mtime,
                 indexPath: path
             )
-            return commitIfCurrent(directories: parsed.directories, fingerprint: currentFingerprint, status: status)
+            return commitIfCurrent(index: parsed.index, fingerprint: currentFingerprint, status: status)
         } catch let err as TinycastIndexError {
             return commitIfCurrent(
-                directories: [],
+                index: .empty,
                 fingerprint: nil,
                 status: .incompatible(reason: err.description, indexPath: path)
             )
         } catch {
             return commitIfCurrent(
-                directories: [],
+                index: .empty,
                 fingerprint: nil,
                 status: .incompatible(reason: error.localizedDescription, indexPath: path)
             )
