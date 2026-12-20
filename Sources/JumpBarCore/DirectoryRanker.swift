@@ -56,7 +56,10 @@ public struct RankingContext: Sendable {
 public enum DirectoryRanker {
     /// Produces display sections for either empty-query categorized mode or fuzzy-search mode.
     public static func rank(context: RankingContext, fileManager: FileManager = .default) -> [DirectorySection] {
-        let trimmedQuery = context.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let whitespaceTrimmed = context.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeQuery = PathUtilities.isDirectPathQuery(context.query)
+            ? context.query.trimmingCharacters(in: .newlines)
+            : whitespaceTrimmed
 
         var finderOrderByCanonical: [String: Int] = [:]
         var canonicalByRaw: [String: String] = [:]
@@ -81,7 +84,7 @@ public enum DirectoryRanker {
             favoriteCanonicals.insert(canon(fav.path))
         }
 
-        if trimmedQuery.isEmpty {
+        if whitespaceTrimmed.isEmpty {
             return rankEmptyQuery(
                 context: context,
                 canon: canon,
@@ -91,7 +94,7 @@ public enum DirectoryRanker {
         }
 
         return rankSearchQuery(
-            query: trimmedQuery,
+            query: activeQuery,
             context: context,
             canon: canon,
             finderOrderByCanonical: finderOrderByCanonical,
@@ -319,7 +322,7 @@ public enum DirectoryRanker {
         if let direct = PathUtilities.resolveDirectPath(query, homeDirectory: context.homeDirectory, fileManager: fileManager) {
             let c = canon(direct.path)
             directPathCanonical = c
-            let existsAny = direct.existsAsDirectory || direct.existsAsFile
+            let existsAny = direct.existsAsDirectory || direct.existsAsFile || direct.isIndeterminate
             let isDir = direct.existsAsFile ? false : true
             let item = DirectoryItem(
                 path: direct.path,
@@ -923,7 +926,15 @@ public enum DirectoryRanker {
                 } else {
                     let f = files[hit.index]
                     let fullPath = tcIndex.fullPath(for: f)
-                    let canonPath = tcIndex.canonicalPath(for: f)
+                    var isDir = false
+                    var canonPath = tcIndex.canonicalPath(for: f)
+                    // Promote symlinks pointing to directories (which Tinycast indexes as non-dir nodes)
+                    // without touching TCC-protected user folders during passive search typing.
+                    if !PathUtilities.isTCCProtectedUserPath(fullPath, homeDirectory: context.homeDirectory)
+                        && PathUtilities.isSymlinkToDirectory(fullPath) {
+                        isDir = true
+                        canonPath = PathUtilities.canonicalPath(fullPath, homeDirectory: context.homeDirectory)
+                    }
                     if hasPriority && priorityPool[canonPath] != nil { continue }
                     if let directPathCanonical, canonPath == directPathCanonical { continue }
                     guard seenTinycastCanonicals.insert(canonPath).inserted else { continue }
@@ -936,11 +947,11 @@ public enum DirectoryRanker {
                             canonicalPath: canonPath,
                             name: f.name,
                             displayParentPath: parentDisplay,
-                            isDirectory: false,
+                            isDirectory: isDir,
                             source: .tinycast,
-                            isFavorite: false,
-                            isOpenInFinder: false,
-                            finderWindowIndex: nil,
+                            isFavorite: isDir && favoriteCanonicals.contains(canonPath),
+                            isOpenInFinder: isDir && finderOrderByCanonical[canonPath] != nil,
+                            finderWindowIndex: isDir ? finderOrderByCanonical[canonPath] : nil,
                             score: hit.score,
                             matchedNameIndices: m?.matchedNameIndices ?? [],
                             matchedPathIndices: m?.matchedPathIndices ?? []
@@ -979,7 +990,7 @@ public enum DirectoryRanker {
         existsAsDirectory: Bool,
         fileManager: FileManager
     ) -> [(path: String, isDirectory: Bool)] {
-        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawQuery.trimmingCharacters(in: .newlines)
         let listDir: String
         let prefixFilter: String
 
