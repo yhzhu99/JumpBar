@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import JumpBarCore
@@ -45,6 +46,111 @@ struct CoreSubsystemsTests {
         #expect(DialogHeuristics.isGoToPathField(role: "AXTextField", identifier: "PathTextField", insideGoToSheet: true))
         #expect(!DialogHeuristics.isGoToPathField(role: "AXTextField", identifier: "saveAsNameTextField", insideGoToSheet: true))
         #expect(!DialogHeuristics.isGoToPathField(role: "AXTextField", subrole: "AXSearchField", identifier: "Search", insideGoToSheet: true))
+    }
+
+    @Test("XPC z-order attribution handles standalone OpenPanel, attached sheets, background panels, and JumpBar key state")
+    func xpcWindowZOrderAttribution() {
+        let selfPID: pid_t = 100
+        let textEditPID: pid_t = 200
+        let terminalPID: pid_t = 300
+        let xpcPID: pid_t = 400
+        let panelRect = CGRect(x: 300, y: 200, width: 850, height: 460)
+        let hostDocRect = CGRect(x: 260, y: 160, width: 920, height: 600)
+        let terminalRect = CGRect(x: 50, y: 50, width: 1200, height: 800)
+
+        // 1. Standalone XPC OpenPanel (TextEdit startup with zero doc windows) sitting above Terminal -> MUST match
+        let standaloneAboveTerminal = [
+            OnScreenWindowSnapshot(ownerPID: xpcPID, layer: 0, bounds: panelRect),
+            OnScreenWindowSnapshot(ownerPID: terminalPID, layer: 0, bounds: terminalRect)
+        ]
+        #expect(DialogHeuristics.hasUnoccludedOnScreenXPCWindow(
+            xpcPID: xpcPID, selfPID: selfPID, onScreenWindows: standaloneAboveTerminal
+        ))
+        #expect(DialogHeuristics.isXPCWindowAttributedToHost(
+            xpcPID: xpcPID,
+            axRect: panelRect,
+            hostPID: textEditPID,
+            selfPID: selfPID,
+            onScreenWindows: standaloneAboveTerminal,
+            isFocusedXPC: true,
+            isJumpBarPanelKey: false,
+            observedXPCPID: 0
+        ))
+        #expect(DialogHeuristics.isXPCWindowAttributedToHost(
+            xpcPID: xpcPID,
+            axRect: panelRect,
+            hostPID: textEditPID,
+            selfPID: selfPID,
+            onScreenWindows: standaloneAboveTerminal,
+            isFocusedXPC: false,
+            isJumpBarPanelKey: false,
+            observedXPCPID: 0
+        ))
+
+        // 2. TextEdit modal sheet (layer > 0) directly above TextEdit doc window -> MUST match
+        let sheetAboveHost = [
+            OnScreenWindowSnapshot(ownerPID: xpcPID, layer: 8, bounds: panelRect),
+            OnScreenWindowSnapshot(ownerPID: textEditPID, layer: 0, bounds: hostDocRect),
+            OnScreenWindowSnapshot(ownerPID: terminalPID, layer: 0, bounds: terminalRect)
+        ]
+        #expect(DialogHeuristics.isXPCWindowAttributedToHost(
+            xpcPID: xpcPID,
+            axRect: panelRect,
+            hostPID: textEditPID,
+            selfPID: selfPID,
+            onScreenWindows: sheetAboveHost,
+            isFocusedXPC: false,
+            isJumpBarPanelKey: false,
+            observedXPCPID: 0
+        ))
+
+        // 3. Unrelated frontmost app (Terminal, hostPID == terminalPID) sitting strictly ABOVE background XPC panel -> MUST reject
+        let terminalAboveBackgroundXPC = [
+            OnScreenWindowSnapshot(ownerPID: terminalPID, layer: 0, bounds: terminalRect),
+            OnScreenWindowSnapshot(ownerPID: xpcPID, layer: 0, bounds: panelRect)
+        ]
+        #expect(!DialogHeuristics.hasUnoccludedOnScreenXPCWindow(
+            xpcPID: xpcPID, selfPID: selfPID, onScreenWindows: terminalAboveBackgroundXPC
+        ))
+        #expect(!DialogHeuristics.isXPCWindowAttributedToHost(
+            xpcPID: xpcPID,
+            axRect: panelRect,
+            hostPID: terminalPID,
+            selfPID: selfPID,
+            onScreenWindows: terminalAboveBackgroundXPC,
+            isFocusedXPC: false,
+            isJumpBarPanelKey: false,
+            observedXPCPID: 0
+        ))
+
+        // 4. JumpBarPanel temporarily key while user types search for observedXPCPID (even with layer > 0 sheet above Terminal) -> MUST match
+        let jumpBarKeyOverXPC = [
+            OnScreenWindowSnapshot(ownerPID: selfPID, layer: 8, bounds: CGRect(x: 300, y: 666, width: 850, height: 42)),
+            OnScreenWindowSnapshot(ownerPID: xpcPID, layer: 8, bounds: panelRect),
+            OnScreenWindowSnapshot(ownerPID: terminalPID, layer: 0, bounds: terminalRect)
+        ]
+        #expect(DialogHeuristics.isXPCWindowAttributedToHost(
+            xpcPID: xpcPID,
+            axRect: panelRect,
+            hostPID: textEditPID,
+            selfPID: selfPID,
+            onScreenWindows: jumpBarKeyOverXPC,
+            isFocusedXPC: false,
+            isJumpBarPanelKey: true,
+            observedXPCPID: xpcPID
+        ))
+
+        // 5. Unrelated floating XPC panel not focused and not observedXPCPID above Terminal -> MUST reject
+        #expect(!DialogHeuristics.isXPCWindowAttributedToHost(
+            xpcPID: xpcPID,
+            axRect: panelRect,
+            hostPID: textEditPID,
+            selfPID: selfPID,
+            onScreenWindows: jumpBarKeyOverXPC,
+            isFocusedXPC: false,
+            isJumpBarPanelKey: true,
+            observedXPCPID: 999
+        ))
     }
 
     @Test("Parses zoxide query -ls output including paths with spaces and Unicode")

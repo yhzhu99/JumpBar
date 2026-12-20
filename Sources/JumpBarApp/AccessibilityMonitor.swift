@@ -431,7 +431,12 @@ final class AccessibilityMonitor {
                             isXPC: isXPC,
                             primaryScreenHeight: primaryHeight
                         ) {
-                            if !isXPC || isXPCWindowOnScreenWithHost(xpcPID: focusedPid, axRect: axFrame(of: cur), hostPID: pid) {
+                            if !isXPC || isXPCWindowOnScreenWithHost(
+                                xpcPID: focusedPid,
+                                axRect: axFrame(of: cur),
+                                hostPID: pid,
+                                isFocusedXPC: true
+                            ) {
                                 return result
                             }
                         }
@@ -545,14 +550,19 @@ final class AccessibilityMonitor {
         }
 
         // 3. Strict on-screen & z-order attributed XPC `openAndSavePanelService` lookup (P0-1):
-        // ONLY accept an XPC window that is currently on-screen in the active Space AND positioned
-        // above/with `targetApp`'s windows in CGWindowList z-order (never hijacking unrelated apps!).
+        // Uses pure `DialogHeuristics` z-order attribution so standalone XPC OpenPanels above
+        // unrelated background apps match while background XPC panels behind unrelated frontmost apps do not.
         let onScreenWindows = Self.fetchOnScreenWindowOrder()
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let isJumpBarKey = NSApp.keyWindow is JumpBarPanel
         let xpcApps = NSRunningApplication.runningApplications(withBundleIdentifier: DialogHeuristics.xpcOpenSaveBundleID)
         for xpcApp in xpcApps {
             let xpcPID = xpcApp.processIdentifier
-            // Quick skip if this XPC PID has zero on-screen windows above unrelated apps
-            guard Self.isXPCPIDFrontmostOrPairedWithHost(xpcPID: xpcPID, hostPID: pid, onScreenWindows: onScreenWindows) else {
+            guard DialogHeuristics.hasUnoccludedOnScreenXPCWindow(
+                xpcPID: xpcPID,
+                selfPID: selfPID,
+                onScreenWindows: onScreenWindows
+            ) else {
                 continue
             }
             let xpcEl = makeAppElement(pid: xpcPID)
@@ -560,7 +570,16 @@ final class AccessibilityMonitor {
             for w in xpcWindows {
                 if isMinimized(w) { continue }
                 guard let rect = axFrame(of: w),
-                      Self.isXPCFrameOnScreenWithHost(xpcPID: xpcPID, axRect: rect, hostPID: pid, onScreenWindows: onScreenWindows) else {
+                      DialogHeuristics.isXPCWindowAttributedToHost(
+                          xpcPID: xpcPID,
+                          axRect: rect,
+                          hostPID: pid,
+                          selfPID: selfPID,
+                          onScreenWindows: onScreenWindows,
+                          isFocusedXPC: false,
+                          isJumpBarPanelKey: isJumpBarKey,
+                          observedXPCPID: observedXPCPID
+                      ) else {
                     continue
                 }
                 if let result = evaluateDialogElement(
@@ -580,20 +599,14 @@ final class AccessibilityMonitor {
         return nil
     }
 
-    // MARK: - On-Screen Z-Order Attribution (P0-1)
+    // MARK: - On-Screen Z-Order Attribution
 
-    private struct OnScreenWindowInfo {
-        let ownerPID: pid_t
-        let layer: Int
-        let bounds: CGRect
-    }
-
-    private static func fetchOnScreenWindowOrder() -> [OnScreenWindowInfo] {
+    private static func fetchOnScreenWindowOrder() -> [OnScreenWindowSnapshot] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] else {
             return []
         }
-        var out: [OnScreenWindowInfo] = []
+        var out: [OnScreenWindowSnapshot] = []
         out.reserveCapacity(list.count)
         for info in list {
             guard
@@ -603,74 +616,29 @@ final class AccessibilityMonitor {
                 let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                 bounds.width >= 100, bounds.height >= 80
             else { continue }
-            out.append(OnScreenWindowInfo(ownerPID: ownerPID, layer: layer, bounds: bounds))
+            out.append(OnScreenWindowSnapshot(ownerPID: ownerPID, layer: layer, bounds: bounds))
         }
         return out
     }
 
-    private func isXPCWindowOnScreenWithHost(xpcPID: pid_t, axRect: CGRect?, hostPID: pid_t) -> Bool {
+    private func isXPCWindowOnScreenWithHost(
+        xpcPID: pid_t,
+        axRect: CGRect?,
+        hostPID: pid_t,
+        isFocusedXPC: Bool
+    ) -> Bool {
         guard let axRect else { return false }
         let onScreen = Self.fetchOnScreenWindowOrder()
-        return Self.isXPCFrameOnScreenWithHost(xpcPID: xpcPID, axRect: axRect, hostPID: hostPID, onScreenWindows: onScreen)
-    }
-
-    private static func isXPCPIDFrontmostOrPairedWithHost(
-        xpcPID: pid_t,
-        hostPID: pid_t,
-        onScreenWindows: [OnScreenWindowInfo]
-    ) -> Bool {
-        let selfPID = ProcessInfo.processInfo.processIdentifier
-        for win in onScreenWindows where win.layer == 0 {
-            if win.ownerPID == selfPID { continue }
-            if win.ownerPID == xpcPID { return true }
-            if win.ownerPID == hostPID {
-                // Host is frontmost; check whether an XPC sheet/panel is immediately adjacent
-                return onScreenWindows.contains(where: { $0.ownerPID == xpcPID && ($0.layer == 0 || $0.layer == 8) })
-            }
-            // Another unrelated normal app window is on top -> this XPC process belongs to a background app!
-            return false
-        }
-        return false
-    }
-
-    private static func isXPCFrameOnScreenWithHost(
-        xpcPID: pid_t,
-        axRect: CGRect,
-        hostPID: pid_t,
-        onScreenWindows: [OnScreenWindowInfo]
-    ) -> Bool {
-        let selfPID = ProcessInfo.processInfo.processIdentifier
-
-        // Locate the matching on-screen CGWindow for this XPC panel.
-        guard let xpcIndex = onScreenWindows.firstIndex(where: { win in
-            win.ownerPID == xpcPID &&
-            abs(win.bounds.origin.x - axRect.origin.x) <= 24 &&
-            abs(win.bounds.origin.y - axRect.origin.y) <= 24 &&
-            abs(win.bounds.width - axRect.width) <= 24 &&
-            abs(win.bounds.height - axRect.height) <= 24
-        }) else {
-            return false
-        }
-
-        // Confirm no unrelated normal (layer == 0) application window sits ABOVE this XPC panel!
-        for i in 0..<xpcIndex {
-            let above = onScreenWindows[i]
-            if above.layer != 0 { continue }
-            if above.ownerPID == selfPID || above.ownerPID == xpcPID || above.ownerPID == hostPID {
-                continue
-            }
-            return false
-        }
-
-        // Confirm that the host app itself has an on-screen window or is genuinely frontmost
-        // (and that no different normal app sits strictly between this XPC panel and `hostPID`).
-        for i in (xpcIndex + 1)..<onScreenWindows.count {
-            let below = onScreenWindows[i]
-            if below.layer != 0 { continue }
-            if below.ownerPID == selfPID || below.ownerPID == xpcPID { continue }
-            return below.ownerPID == hostPID
-        }
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier == hostPID
+        return DialogHeuristics.isXPCWindowAttributedToHost(
+            xpcPID: xpcPID,
+            axRect: axRect,
+            hostPID: hostPID,
+            selfPID: ProcessInfo.processInfo.processIdentifier,
+            onScreenWindows: onScreen,
+            isFocusedXPC: isFocusedXPC,
+            isJumpBarPanelKey: NSApp.keyWindow is JumpBarPanel,
+            observedXPCPID: observedXPCPID
+        )
     }
 
     // MARK: - Element Evaluation

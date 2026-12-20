@@ -1,4 +1,18 @@
+import CoreGraphics
 import Foundation
+
+/// Lightweight snapshot of an on-screen `CGWindowList` window used for pure z-order attribution.
+public struct OnScreenWindowSnapshot: Equatable, Sendable {
+    public let ownerPID: pid_t
+    public let layer: Int
+    public let bounds: CGRect
+
+    public init(ownerPID: pid_t, layer: Int, bounds: CGRect) {
+        self.ownerPID = ownerPID
+        self.layer = layer
+        self.bounds = bounds
+    }
+}
 
 /// Pure, testable representation of an AX window/sheet node for dialog classification.
 public struct AXDialogCandidate: Equatable, Sendable {
@@ -170,5 +184,87 @@ public enum DialogHeuristics {
         }
         guard insideGoToSheet else { return false }
         return role == "AXTextField" || role == "AXComboBox"
+    }
+
+    /// Quick pre-check determining whether `xpcPID` has any on-screen window that is not occluded
+    /// in z-order by another normal (`layer == 0`) application window.
+    public static func hasUnoccludedOnScreenXPCWindow(
+        xpcPID: pid_t,
+        selfPID: pid_t,
+        onScreenWindows: [OnScreenWindowSnapshot]
+    ) -> Bool {
+        for win in onScreenWindows {
+            if win.ownerPID == xpcPID {
+                return true
+            }
+            if win.layer == 0 && win.ownerPID != selfPID {
+                // Another normal app window sits strictly above every window of this XPC process.
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Pure z-order attribution determining whether an on-screen XPC `openAndSavePanelService`
+    /// window (`xpcPID`, `axRect`) genuinely belongs to the active `hostPID` interaction.
+    ///
+    /// Rules:
+    /// 1. The XPC panel must be present in the active Space's `.optionOnScreenOnly` window list.
+    /// 2. Loop 1 (`0..<xpcIndex`): reject ANY normal (`layer == 0`) window strictly above `xpcPID`
+    ///    where `ownerPID != selfPID && ownerPID != xpcPID` (never exempt `hostPID`, because an
+    ///    active Open/Save dialog always sits above its host app).
+    /// 3. Loop 2:
+    ///    - If `xpcWin.layer == 0` (topmost normal window on screen, e.g. standalone startup
+    ///      TextEdit/Preview OpenPanel with zero host doc windows), OR `isFocusedXPC`, OR
+    ///      `isJumpBarPanelKey && observedXPCPID == xpcPID` -> accept.
+    ///    - Otherwise (modal/floating `layer > 0` sheet not directly focused), require the first
+    ///      normal (`layer == 0`) non-self/non-XPC window immediately below it to belong to `hostPID`
+    ///      and intersect its bounds.
+    public static func isXPCWindowAttributedToHost(
+        xpcPID: pid_t,
+        axRect: CGRect,
+        hostPID: pid_t,
+        selfPID: pid_t,
+        onScreenWindows: [OnScreenWindowSnapshot],
+        isFocusedXPC: Bool,
+        isJumpBarPanelKey: Bool,
+        observedXPCPID: pid_t
+    ) -> Bool {
+        guard let xpcIndex = onScreenWindows.firstIndex(where: { win in
+            win.ownerPID == xpcPID &&
+            abs(win.bounds.origin.x - axRect.origin.x) <= 24 &&
+            abs(win.bounds.origin.y - axRect.origin.y) <= 24 &&
+            abs(win.bounds.width - axRect.width) <= 24 &&
+            abs(win.bounds.height - axRect.height) <= 24
+        }) else {
+            return false
+        }
+
+        // Loop 1: Reject if ANY normal (layer == 0) window sits strictly above this XPC panel
+        // (do NOT exempt hostPID — an unrelated frontmost app above a background XPC panel must be rejected).
+        for i in 0..<xpcIndex {
+            let above = onScreenWindows[i]
+            if above.layer == 0 && above.ownerPID != selfPID && above.ownerPID != xpcPID {
+                return false
+            }
+        }
+
+        let xpcWin = onScreenWindows[xpcIndex]
+
+        // Loop 2: Standalone topmost normal XPC panel, directly focused XPC panel,
+        // or previously tracked XPC panel while JumpBarPanel temporarily holds key focus.
+        if xpcWin.layer == 0 || isFocusedXPC || (isJumpBarPanelKey && observedXPCPID == xpcPID) {
+            return true
+        }
+
+        // Floating/modal (layer > 0) XPC sheet: must sit directly above an intersecting hostPID window.
+        for i in (xpcIndex + 1)..<onScreenWindows.count {
+            let below = onScreenWindows[i]
+            if below.layer != 0 { continue }
+            if below.ownerPID == selfPID || below.ownerPID == xpcPID { continue }
+            return below.ownerPID == hostPID && below.bounds.intersects(xpcWin.bounds)
+        }
+
+        return false
     }
 }
