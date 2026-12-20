@@ -14,9 +14,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
+    private let tinycastStatusProvider: () -> TinycastIndexStatus
 
     private var isPaused: Bool = false
-    private var tinycastStatus: TinycastIndexStatus = .notFound(expectedPath: JumpBarConfig.defaultTinycastIndexPath)
+    private var tinycastStatus: TinycastIndexStatus
     private var lastNonSelfApp: (bundleID: String, name: String)?
 
     private let statusHeaderItem = NSMenuItem(title: "JumpBar — Active", action: nil, keyEquivalent: "")
@@ -28,7 +29,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let preferencesItem = NSMenuItem(title: "Preferences…", action: #selector(handleOpenPreferences), keyEquivalent: ",")
     private let quitItem = NSMenuItem(title: "Quit JumpBar", action: #selector(handleQuit), keyEquivalent: "q")
 
-    override init() {
+    init(tinycastStatusProvider: @escaping () -> TinycastIndexStatus) {
+        self.tinycastStatusProvider = tinycastStatusProvider
+        self.tinycastStatus = tinycastStatusProvider()
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
 
@@ -73,6 +76,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        // Always pull live Tinycast status so background dialog-time reloads reflect immediately (P2-1).
+        tinycastStatus = tinycastStatusProvider()
         refreshMenuItems()
     }
 

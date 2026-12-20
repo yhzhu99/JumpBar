@@ -36,7 +36,15 @@ final class OnboardingModel: ObservableObject {
     func refresh() {
         accessibilityGranted = AXIsProcessTrusted()
         finderStatus = FinderBridge.checkAutomationPermission(askUserIfNeeded: false)
-        tinycastStatus = tinycastStore.refreshIfNeeded(force: false)
+        // Show instant cached snapshot first, then refresh off @MainActor so the 1s poll timer never stalls UI (P1-2).
+        tinycastStatus = tinycastStore.snapshot().status
+        let store = tinycastStore
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let latest = store.refreshIfNeeded(force: false)
+            Task { @MainActor [weak self] in
+                self?.tinycastStatus = latest
+            }
+        }
     }
 
     func requestAccessibility() {
@@ -90,6 +98,7 @@ private struct OnboardingView: View {
                     Text("Quick Switch for macOS Open & Save dialogs — built as a Tinycast companion.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

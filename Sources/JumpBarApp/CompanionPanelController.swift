@@ -12,7 +12,7 @@ final class JumpBarPanel: NSPanel {
 /// Coordinates the docked companion bar, expandable results popover, ranking updates,
 /// keyboard/mouse navigation, Quick Actions menu, and multi-display tracking of the active dialog.
 @MainActor
-final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsPopoverViewDelegate {
+final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarViewDelegate, ResultsPopoverViewDelegate {
     var onJumpRequested: ((String, ActiveDialogSnapshot) -> Void)?
     var onFavoriteToggled: ((String) -> Bool)?
     var onIgnoreHostApp: ((String, String) -> Void)?
@@ -22,6 +22,7 @@ final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsP
     private let tinycastStore: TinycastIndexStore
     private let zoxideLoader: ZoxideLoader
     private let finderBridge: FinderBridge
+    private let searchQueue = DispatchQueue(label: "com.yhzhu99.JumpBar.SearchRanker", qos: .userInteractive)
 
     private let panel: JumpBarPanel
     private let rootContainer = NSView()
@@ -32,9 +33,11 @@ final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsP
     private var activeDialog: ActiveDialogSnapshot?
     private var currentLayout: DockLayout?
     private var isExpanded = false
+    private var isShowingActionsMenu = false
     private var filterMode: BarFilterMode = .all
     private var currentQuery = ""
     private var currentSections: [DirectorySection] = []
+    private var searchGeneration: UInt64 = 0
     private var localKeyMonitor: Any?
 
     private let popoverGap: CGFloat = 5.0
@@ -67,6 +70,7 @@ final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsP
         panel.isMovable = false
         panel.animationBehavior = .none
         panel.initialFirstResponder = nil
+        panel.delegate = self
 
         rootContainer.wantsLayer = true
         rootContainer.layer?.backgroundColor = NSColor.clear.cgColor
@@ -195,7 +199,24 @@ final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsP
         hide()
     }
 
-    // MARK: - Source Refresh & Ranking
+    func windowDidResignKey(_ notification: Notification) {
+        // Collapse expanded results when user clicks back into the Open/Save dialog (P1-6),
+        // unless the Quick Actions NSMenu is temporarily open.
+        guard isExpanded, !isShowingActionsMenu else { return }
+        isExpanded = false
+        filterMode = .all
+        currentQuery = ""
+        searchGeneration &+= 1
+        compactBar.setQueryText("", notifyDelegate: false)
+        compactBar.setExpanded(false, filterMode: .all)
+        compactBar.setSearchFocused(false)
+        resultsView.isHidden = true
+        if let dialog = activeDialog {
+            relayoutForCurrentDialog(dialog)
+        }
+    }
+
+    // MARK: - Source Refresh & Async Off-MainActor Ranking (P1-1)
 
     private func refreshAsyncSources() {
         let cfg = configStore.config
@@ -209,7 +230,7 @@ final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsP
             }
         }
 
-        // 2. Async Finder open windows query (also passively records observed Finder folders into History!)
+        // 2. Async Finder open windows query (also passively records observed Finder folders into History)
         Task { [weak self] in
             guard let self else { return }
             let paths = await self.finderBridge.fetchOpenWindows()
@@ -230,15 +251,22 @@ final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsP
     }
 
     private func recomputeResults() {
+        searchGeneration &+= 1
+        let gen = searchGeneration
+
         let cfg = configStore.config
         let appBundle = activeDialog?.hostBundleIdentifier
         let appHistory = appBundle.flatMap { cfg.perAppHistory[$0] } ?? []
         let tinycastSnapshot = cfg.enableTinycastIndex ? tinycastStore.snapshot() : ([], .disabled(indexPath: cfg.resolvedTinycastIndexPath))
         let zoxideItems = cfg.enableZoxide ? zoxideLoader.cachedSnapshot() : []
+        let query = currentQuery
+        let mode = filterMode
+        let currentDir = activeDialog?.currentDirectoryPath
+        let isCurrentDirPinned = currentDir.map { configStore.isFavorite(path: $0) } ?? false
 
         let context = RankingContext(
-            query: currentQuery,
-            filterMode: filterMode,
+            query: query,
+            filterMode: mode,
             activeAppBundleIdentifier: appBundle,
             finderWindows: finderBridge.cachedOpenWindows(),
             favorites: cfg.favorites,
@@ -249,39 +277,60 @@ final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsP
             tinycastDirectories: tinycastSnapshot.directories
         )
 
-        let sections = DirectoryRanker.rank(context: context)
+        let tinycastStatus = tinycastSnapshot.status
+
+        searchQueue.async { [weak self] in
+            let sections = DirectoryRanker.rank(context: context)
+            Task { @MainActor [weak self] in
+                guard let self, self.searchGeneration == gen else { return }
+                self.applyRankedSections(
+                    sections,
+                    query: query,
+                    mode: mode,
+                    tinycastStatus: tinycastStatus,
+                    pinnableCurrentFolder: (mode == .favorites && !isCurrentDirPinned) ? currentDir : nil
+                )
+            }
+        }
+    }
+
+    private func applyRankedSections(
+        _ sections: [DirectorySection],
+        query: String,
+        mode: BarFilterMode,
+        tinycastStatus: TinycastIndexStatus,
+        pinnableCurrentFolder: String?
+    ) {
         currentSections = sections
 
-        var pinnableFolder: String?
-        if filterMode == .favorites, let cur = activeDialog?.currentDirectoryPath, !configStore.isFavorite(path: cur) {
-            pinnableFolder = cur
-        }
-
         let emptyMessage: String
-        switch filterMode {
+        switch mode {
         case .favorites:
             emptyMessage = "No favorite folders yet. Click ★ on any folder to pin it for one-click access."
         case .history:
             emptyMessage = "No recent folders yet. Folders you visit or open in Finder will appear here automatically."
         case .all:
-            if currentQuery.isEmpty {
-                if !tinycastSnapshot.status.isConnected {
+            if query.isEmpty {
+                if !tinycastStatus.isConnected {
                     emptyMessage = "No open Finder windows or recent folders yet.\nType a path starting with ~/ or /, or connect Tinycast in Preferences → Sources."
                 } else {
-                    emptyMessage = "Type to search \(tinycastSnapshot.status.directoryCount.formatted()) folders from Tinycast, or open a Finder window."
+                    emptyMessage = "Type to search \(tinycastStatus.directoryCount.formatted()) folders from Tinycast, or open a Finder window."
                 }
-            } else if !tinycastSnapshot.status.isConnected {
+            } else if !tinycastStatus.isConnected {
                 emptyMessage = "No matching folders.\nPair with Tinycast (tinycast.dev) in Preferences → Sources for instant full-disk folder search."
             } else {
-                emptyMessage = "No matching folders for \"\(currentQuery)\""
+                emptyMessage = "No matching folders for \"\(query)\""
             }
         }
 
         resultsView.update(
             sections: sections,
             emptyMessage: emptyMessage,
-            pinnableCurrentFolder: pinnableFolder
+            pinnableCurrentFolder: pinnableCurrentFolder
         )
+        if isExpanded, let dialog = activeDialog {
+            relayoutForCurrentDialog(dialog)
+        }
     }
 
     // MARK: - Pure Auto Layout Geometry (Zero-Shift Bar Pinning)
@@ -361,6 +410,12 @@ final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsP
     private func installLocalKeyMonitor() {
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.panel.isKeyWindow else { return event }
+
+            // Respect active CJK/Rime IME composition: never swallow Esc or editing keys while marked text exists (P1-6).
+            if let fieldEditor = self.panel.firstResponder as? NSTextView, fieldEditor.hasMarkedText() {
+                return event
+            }
+
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
@@ -448,6 +503,8 @@ final class CompanionPanelController: NSObject, CompactBarViewDelegate, ResultsP
         menu.addItem(prefsItem)
 
         let point = NSPoint(x: 0, y: anchorView.bounds.minY - 4)
+        isShowingActionsMenu = true
+        defer { isShowingActionsMenu = false }
         menu.popUp(positioning: nil, at: point, in: anchorView)
     }
 

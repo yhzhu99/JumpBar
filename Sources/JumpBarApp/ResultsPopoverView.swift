@@ -15,9 +15,21 @@ private enum ResultRowEntry {
     case item(DirectoryItem, quickSlot: Int?)
 }
 
+/// Scroll view that always uses floating overlay scrollers so row pills keep exact symmetric
+/// left/right margins even when macOS "Show scroll bars: Always" is enabled (P1-9).
+@MainActor
+private final class OverlayScrollView: NSScrollView {
+    override func tile() {
+        if scrollerStyle != .overlay {
+            scrollerStyle = .overlay
+        }
+        super.tile()
+    }
+}
+
 /// Pure AppKit expandable results popover with 44pt two-line rows, crisp fuzzy-match highlights,
 /// middle-truncated `~/…` parent paths, tabular `⌘1`–`⌘9` hints, zero-jitter hover star slot,
-/// tight shrink-wrapping up to 7 rows, and adaptive Light/Dark `NSVisualEffectView`.
+/// complete-row height snapping, and adaptive Light/Dark `NSVisualEffectView`.
 @MainActor
 final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTableViewDelegate {
     weak var delegate: ResultsPopoverViewDelegate?
@@ -30,7 +42,7 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
 
     private let pinBanner = NSView()
     private let pinBannerButton = NSButton(title: "", target: nil, action: nil)
-    private let scrollView = NSScrollView()
+    private let scrollView = OverlayScrollView()
     private let tableView = NSTableView()
     private let emptyLabel = NSTextField(wrappingLabelWithString: "")
     private let footerDivider = NSView()
@@ -66,9 +78,8 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
 
         pinBannerButton.isBordered = false
         pinBannerButton.font = .systemFont(ofSize: 12, weight: .medium)
-        pinBannerButton.contentTintColor = .controlAccentColor
         pinBannerButton.imagePosition = .imageLeading
-        pinBannerButton.image = NSImage(systemSymbolName: "star.badge.plus", accessibilityDescription: "Pin folder")
+        pinBannerButton.image = NSImage(systemSymbolName: "star.circle", accessibilityDescription: "Pin folder")
         pinBannerButton.target = self
         pinBannerButton.action = #selector(handlePinBannerClicked)
         pinBannerButton.translatesAutoresizingMaskIntoConstraints = false
@@ -94,6 +105,7 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
+        scrollView.scrollerStyle = .overlay
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -159,8 +171,11 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
 
     override func layout() {
         super.layout()
-        if let col = tableView.tableColumns.first, bounds.width > 0 {
-            col.width = bounds.width
+        if let col = tableView.tableColumns.first {
+            let targetW = scrollView.contentSize.width > 0 ? scrollView.contentSize.width : bounds.width
+            if targetW > 0 {
+                col.width = targetW
+            }
         }
     }
 
@@ -168,7 +183,22 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.12)).cgColor
         footerDivider.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.08)).cgColor
-        pinBanner.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.12 : 0.06).cgColor
+        pinBanner.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.16 : 0.06).cgColor
+
+        let bannerAccent: NSColor = isDark
+            ? NSColor(calibratedRed: 0.56, green: 0.82, blue: 1.0, alpha: 1.0)
+            : .controlAccentColor
+        pinBannerButton.contentTintColor = bannerAccent
+        let title = pinBannerButton.title
+        if !title.isEmpty {
+            pinBannerButton.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                    .foregroundColor: bannerAccent
+                ]
+            )
+        }
     }
 
     // MARK: - Public API
@@ -206,6 +236,7 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
             pinBannerButton.title = "Pin current folder \"\(folderName)\""
             pinBanner.isHidden = false
             pinBannerHeightConstraint.constant = Self.pinBannerHeight
+            updateVisualAppearance()
         } else {
             pinBanner.isHidden = true
             pinBannerHeightConstraint.constant = 0
@@ -221,21 +252,43 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
         }
     }
 
-    /// Tightly shrink-wraps to the exact row count (zero empty void), capped cleanly at ~7 rows (`maxHeight`).
+    /// Snaps tightly to the tallest complete item-row boundary `<= maxHeight` so neither
+    /// categorized views (with section headers) nor search results ever slice a row in half (P1-9).
     func preferredHeight(maxHeight: CGFloat) -> CGFloat {
         let bannerH = pinBanner.isHidden ? 0 : Self.pinBannerHeight
         let chromeH = bannerH + Self.listVerticalInset * 2 + Self.footerHeight + 1
         if selectableIndices.isEmpty {
             return min(maxHeight, chromeH + 68)
         }
-        var rowsH: CGFloat = 0
+
+        let maxRowsHeight = max(Self.itemRowHeight + 1, maxHeight - chromeH)
+        var accumulated: CGFloat = 0
+        var lastCompleteItemHeight: CGFloat = 0
+
         for row in rows {
+            let rowH: CGFloat
+            let isItem: Bool
             switch row {
-            case .header: rowsH += Self.headerRowHeight + 1
-            case .item: rowsH += Self.itemRowHeight + 1
+            case .header:
+                rowH = Self.headerRowHeight + 1
+                isItem = false
+            case .item:
+                rowH = Self.itemRowHeight + 1
+                isItem = true
+            }
+
+            if accumulated + rowH > maxRowsHeight {
+                break
+            }
+            accumulated += rowH
+            if isItem {
+                // Never snap right after an orphan section header at the bottom edge.
+                lastCompleteItemHeight = accumulated
             }
         }
-        return min(maxHeight, ceil(chromeH + rowsH))
+
+        let snappedRows = lastCompleteItemHeight > 0 ? lastCompleteItemHeight : min(accumulated, maxRowsHeight)
+        return min(maxHeight, ceil(chromeH + snappedRows))
     }
 
     var selectedItem: DirectoryItem? {
@@ -398,6 +451,7 @@ private final class DirectoryRowCellView: NSView {
     private let shortcutLabel = NSTextField(labelWithString: "")
     private let pinButton = NSButton(title: "", target: nil, action: nil)
 
+    private var currentItem: DirectoryItem?
     private var currentPath: String = ""
     private var isFavorite: Bool = false
     private var isSelectedState: Bool = false
@@ -542,60 +596,12 @@ private final class DirectoryRowCellView: NSView {
     }
 
     func configure(item: DirectoryItem, quickSlot: Int?, isSelected: Bool, isHovered: Bool) {
+        currentItem = item
         currentPath = item.path
         isFavorite = item.isFavorite
         isSelectedState = isSelected
         isHoveredState = isHovered
         toolTip = item.path
-
-        // Icon and subtle semantic well tint
-        let iconTint: NSColor
-        if !item.exists {
-            iconView.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Missing")
-            iconTint = .systemOrange
-        } else {
-            iconView.image = NSImage(systemSymbolName: item.source.symbolName, accessibilityDescription: item.source.displayBadge)
-            switch item.source {
-            case .finder, .directPath: iconTint = .controlAccentColor
-            case .favorite: iconTint = .systemOrange
-            default: iconTint = .secondaryLabelColor
-            }
-        }
-        iconView.contentTintColor = iconTint
-        iconWell.layer?.backgroundColor = iconTint.withAlphaComponent(0.10).cgColor
-
-        // Two-line content (highlight parent path segment matches when match occurred in parent path)
-        nameLabel.attributedStringValue = buildHighlightedText(
-            item.name,
-            matchedIndices: item.matchedNameIndices,
-            baseFont: .systemFont(ofSize: 13, weight: .medium),
-            matchFont: .systemFont(ofSize: 13, weight: .semibold),
-            baseColor: .labelColor
-        )
-        let parentMatches = item.matchedPathIndices.filter { $0 < item.displayParentPath.count }
-        pathLabel.attributedStringValue = buildHighlightedText(
-            item.displayParentPath,
-            matchedIndices: parentMatches,
-            baseFont: .systemFont(ofSize: 11, weight: .regular),
-            matchFont: .systemFont(ofSize: 11, weight: .medium),
-            baseColor: .secondaryLabelColor
-        )
-
-        // Restrained semantic source badge
-        if !item.exists {
-            badgeLabel.stringValue = "Not found"
-            badgeLabel.textColor = .systemOrange
-            badgeContainer.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.14).cgColor
-            badgeContainer.isHidden = false
-        } else if item.source == .finder || item.source == .zoxide || item.source == .recentApp || item.source == .directPath {
-            badgeLabel.stringValue = item.source.displayBadge
-            let tint: NSColor = (item.source == .finder || item.source == .directPath) ? .controlAccentColor : .secondaryLabelColor
-            badgeLabel.textColor = tint
-            badgeContainer.layer?.backgroundColor = tint.withAlphaComponent(0.11).cgColor
-            badgeContainer.isHidden = false
-        } else {
-            badgeContainer.isHidden = true
-        }
 
         // Fixed-column tabular ⌘1..⌘9 hint
         if let slot = quickSlot {
@@ -615,17 +621,86 @@ private final class DirectoryRowCellView: NSView {
         updateHighlightAppearance()
     }
 
+    /// Returns high-contrast accent foreground colors calibrated for both Light and Dark surfaces (P1-9).
+    private func highContrastAccentColor(isDark: Bool, onSelectedRow: Bool) -> NSColor {
+        if isDark {
+            return onSelectedRow
+                ? NSColor(calibratedRed: 0.72, green: 0.90, blue: 1.0, alpha: 1.0)
+                : NSColor(calibratedRed: 0.48, green: 0.78, blue: 1.0, alpha: 1.0)
+        }
+        return .controlAccentColor
+    }
+
     private func updateHighlightAppearance() {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         if isSelectedState {
-            pillView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.24 : 0.14).cgColor
+            pillView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.30 : 0.14).cgColor
         } else if isHoveredState {
             pillView.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(0.045)).cgColor
         } else {
             pillView.layer?.backgroundColor = NSColor.clear.cgColor
         }
 
-        // Fixed slot alpha toggle guarantees zero horizontal layout shift on hover or pin!
+        if let item = currentItem {
+            let accent = highContrastAccentColor(isDark: isDark, onSelectedRow: isSelectedState)
+            let iconTint: NSColor
+            if !item.exists {
+                iconView.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Missing")
+                iconTint = .systemOrange
+            } else {
+                iconView.image = NSImage(systemSymbolName: item.source.symbolName, accessibilityDescription: item.source.displayBadge)
+                switch item.source {
+                case .finder, .directPath: iconTint = accent
+                case .favorite: iconTint = .systemOrange
+                default: iconTint = isDark && isSelectedState ? NSColor.white.withAlphaComponent(0.85) : .secondaryLabelColor
+                }
+            }
+            iconView.contentTintColor = iconTint
+            iconWell.layer?.backgroundColor = iconTint.withAlphaComponent(isDark ? 0.16 : 0.10).cgColor
+
+            // Two-line content with adaptive high-contrast fuzzy-match highlights
+            nameLabel.attributedStringValue = buildHighlightedText(
+                item.name,
+                matchedIndices: item.matchedNameIndices,
+                baseFont: .systemFont(ofSize: 13, weight: .medium),
+                matchFont: .systemFont(ofSize: 13, weight: .semibold),
+                baseColor: isDark && isSelectedState ? .white : .labelColor,
+                matchColor: accent
+            )
+            let parentMatches = item.matchedPathIndices.filter { $0 < item.displayParentPath.count }
+            pathLabel.attributedStringValue = buildHighlightedText(
+                item.displayParentPath,
+                matchedIndices: parentMatches,
+                baseFont: .systemFont(ofSize: 11, weight: .regular),
+                matchFont: .systemFont(ofSize: 11, weight: .semibold),
+                baseColor: isDark && isSelectedState ? NSColor.white.withAlphaComponent(0.74) : .secondaryLabelColor,
+                matchColor: accent
+            )
+
+            // Restrained semantic source badge with verified Dark Mode contrast
+            if !item.exists {
+                badgeLabel.stringValue = "Not found"
+                badgeLabel.textColor = .systemOrange
+                badgeContainer.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isDark ? 0.22 : 0.14).cgColor
+                badgeContainer.isHidden = false
+            } else if item.source == .finder || item.source == .zoxide || item.source == .recentApp || item.source == .directPath {
+                badgeLabel.stringValue = item.source.displayBadge
+                if item.source == .finder || item.source == .directPath {
+                    badgeLabel.textColor = accent
+                    badgeContainer.layer?.backgroundColor = accent.withAlphaComponent(isDark ? 0.20 : 0.11).cgColor
+                } else {
+                    badgeLabel.textColor = isDark && isSelectedState ? NSColor.white.withAlphaComponent(0.88) : .secondaryLabelColor
+                    badgeContainer.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.11) : NSColor.black.withAlphaComponent(0.06)).cgColor
+                }
+                badgeContainer.isHidden = false
+            } else {
+                badgeContainer.isHidden = true
+            }
+        }
+
+        shortcutLabel.textColor = (isDark && isSelectedState) ? NSColor.white.withAlphaComponent(0.72) : .tertiaryLabelColor
+
+        // Fixed slot alpha toggle guarantees zero horizontal layout shift on hover or pin
         let showPin = isFavorite || isSelectedState || isHoveredState
         pinButton.alphaValue = showPin ? 1.0 : 0.0
         pinButton.isEnabled = showPin
@@ -633,7 +708,9 @@ private final class DirectoryRowCellView: NSView {
             systemSymbolName: isFavorite ? "star.fill" : "star",
             accessibilityDescription: isFavorite ? "Unpin favorite" : "Pin favorite"
         )
-        pinButton.contentTintColor = isFavorite ? .systemOrange : .tertiaryLabelColor
+        pinButton.contentTintColor = isFavorite
+            ? .systemOrange
+            : ((isDark && isSelectedState) ? NSColor.white.withAlphaComponent(0.72) : .tertiaryLabelColor)
     }
 
     private func buildHighlightedText(
@@ -641,7 +718,8 @@ private final class DirectoryRowCellView: NSView {
         matchedIndices: [Int],
         baseFont: NSFont,
         matchFont: NSFont,
-        baseColor: NSColor
+        baseColor: NSColor,
+        matchColor: NSColor
     ) -> NSAttributedString {
         let attr = NSMutableAttributedString(
             string: text,
@@ -659,7 +737,7 @@ private final class DirectoryRowCellView: NSView {
                 attr.addAttributes(
                     [
                         .font: matchFont,
-                        .foregroundColor: NSColor.controlAccentColor
+                        .foregroundColor: matchColor
                     ],
                     range: NSRange(location: utf16Offset, length: len)
                 )

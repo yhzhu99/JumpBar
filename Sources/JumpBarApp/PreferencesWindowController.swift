@@ -70,7 +70,8 @@ final class PreferencesModel: ObservableObject {
         favorites = cfg.favorites
         ignoredApps = cfg.ignoredApps
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
-        tinycastStatus = tinycastStore.refreshIfNeeded(force: false)
+        tinycastStatus = tinycastStore.snapshot().status
+        refreshTinycastAsync(force: false)
         zoxideBinaryPath = zoxideLoader.locateBinary()
         zoxideCount = zoxideLoader.cachedSnapshot().count
         if enableZoxide {
@@ -95,6 +96,7 @@ final class PreferencesModel: ObservableObject {
         }
     }
 
+    /// Persists General, Shortcuts, and zoxide settings without triggering Tinycast I/O (P1-2).
     func persistGeneralAndShortcuts() {
         configStore.update { cfg in
             cfg.dockPosition = dockPosition
@@ -103,19 +105,37 @@ final class PreferencesModel: ObservableObject {
             cfg.primaryHotkeyBehavior = primaryHotkeyBehavior
             cfg.clickBackgroundFinderToJump = clickBackgroundFinderToJump
             cfg.showQuickFinderChips = showQuickFinderChips
-            cfg.enableTinycastIndex = enableTinycastIndex
-            cfg.tinycastIndexPath = (tinycastIndexPath == JumpBarConfig.defaultTinycastIndexPath) ? nil : tinycastIndexPath
             cfg.enableZoxide = enableZoxide
         }
-        tinycastStore.configure(enabled: enableTinycastIndex, indexPath: tinycastIndexPath)
-        tinycastStatus = tinycastStore.refreshIfNeeded(force: true)
         onSettingsChanged()
+    }
+
+    /// Persists Tinycast settings and reloads `index.bin` asynchronously off `@MainActor` (P1-2).
+    func persistTinycastSettings() {
+        configStore.update { cfg in
+            cfg.enableTinycastIndex = enableTinycastIndex
+            cfg.tinycastIndexPath = (tinycastIndexPath == JumpBarConfig.defaultTinycastIndexPath) ? nil : tinycastIndexPath
+        }
+        tinycastStore.configure(enabled: enableTinycastIndex, indexPath: tinycastIndexPath)
+        tinycastStatus = tinycastStore.snapshot().status
+        refreshTinycastAsync(force: true)
     }
 
     func reloadTinycastNow() {
         tinycastStore.configure(enabled: enableTinycastIndex, indexPath: tinycastIndexPath)
-        tinycastStatus = tinycastStore.refreshIfNeeded(force: true)
-        onSettingsChanged()
+        refreshTinycastAsync(force: true)
+    }
+
+    private func refreshTinycastAsync(force: Bool) {
+        let store = tinycastStore
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let status = store.refreshIfNeeded(force: force)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.tinycastStatus = status
+                self.onSettingsChanged()
+            }
+        }
     }
 
     func chooseTinycastIndexFile() {
@@ -127,13 +147,13 @@ final class PreferencesModel: ObservableObject {
         panel.directoryURL = URL(fileURLWithPath: tinycastIndexPath).deletingLastPathComponent()
         if panel.runModal() == .OK, let url = panel.url {
             tinycastIndexPath = url.path
-            persistGeneralAndShortcuts()
+            persistTinycastSettings()
         }
     }
 
     func resetTinycastIndexPath() {
         tinycastIndexPath = JumpBarConfig.defaultTinycastIndexPath
-        persistGeneralAndShortcuts()
+        persistTinycastSettings()
     }
 
     func addFavoriteViaPicker() {
@@ -292,7 +312,7 @@ private struct SourcesTab: View {
                             .foregroundStyle(.secondary)
 
                         Toggle("Enable Tinycast folder search", isOn: $model.enableTinycastIndex)
-                            .onChange(of: model.enableTinycastIndex) { _, _ in model.persistGeneralAndShortcuts() }
+                            .onChange(of: model.enableTinycastIndex) { _, _ in model.persistTinycastSettings() }
 
                         HStack(spacing: 8) {
                             Text(PathUtilities.abbreviateHome(model.tinycastIndexPath))
@@ -301,6 +321,10 @@ private struct SourcesTab: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer()
+                            if model.tinycastIndexPath != JumpBarConfig.defaultTinycastIndexPath {
+                                Button("Reset") { model.resetTinycastIndexPath() }
+                                    .controlSize(.small)
+                            }
                             Button("Choose…") { model.chooseTinycastIndexFile() }
                                 .controlSize(.small)
                             Button("Reload") { model.reloadTinycastNow() }
@@ -516,12 +540,14 @@ private struct StatusPill: View {
 @MainActor
 private final class HotkeyRecorderState: ObservableObject {
     @Published var isRecording = false
+    var onWillStartRecording: (() -> Void)?
     private var monitor: Any?
 
     func toggle(onCapture: @escaping (HotkeySpec) -> Void) {
         if isRecording {
             stop()
         } else {
+            onWillStartRecording?()
             start(onCapture: onCapture)
         }
     }
@@ -595,6 +621,13 @@ final class PreferencesWindowController {
             zoxideLoader: zoxideLoader,
             onSettingsChanged: onSettingsChanged
         )
+        // Ensure dual shortcut recorders are strictly mutually exclusive (P2-2).
+        primaryRecorder.onWillStartRecording = { [weak searchRecorder] in
+            searchRecorder?.stop()
+        }
+        searchRecorder.onWillStartRecording = { [weak primaryRecorder] in
+            primaryRecorder?.stop()
+        }
     }
 
     func show() {
