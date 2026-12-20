@@ -290,6 +290,18 @@ struct TinycastIndexReaderTests {
         #expect(throws: TinycastIndexError.self) {
             try TinycastIndexReader.parseDirectories(from: overflowHeader)
         }
+
+        // P1-4 regression: directoryCount > Int32.max must throw corruptHeader instead of Int32 trap
+        var dirOverflowHeader = Data(repeating: 0, count: 96)
+        dirOverflowHeader.replaceSubrange(0..<8, with: "TCFIDX01".utf8)
+        var hugeDirs = UInt64(Int(Int32.max) + 1).littleEndian
+        withUnsafeBytes(of: &ver) { dirOverflowHeader.replaceSubrange(8..<12, with: $0) }
+        withUnsafeBytes(of: &rootC) { dirOverflowHeader.replaceSubrange(12..<16, with: $0) }
+        withUnsafeBytes(of: &hugeDirs) { dirOverflowHeader.replaceSubrange(16..<24, with: $0) }
+        withUnsafeBytes(of: &hugeDirs) { dirOverflowHeader.replaceSubrange(24..<32, with: $0) }
+        #expect(throws: TinycastIndexError.self) {
+            try TinycastIndexReader.parseIndex(from: dirOverflowHeader)
+        }
     }
 
     @Test("Resolves symlinked root canonicalPath onto descendants for symlink deduplication")

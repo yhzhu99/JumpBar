@@ -65,6 +65,18 @@ struct CoreSubsystemsTests {
             isXPCFilePanelProcess: true
         )
         #expect(DialogHeuristics.classify(xpcOpen) == .openPanel)
+
+        // P2-4: Localized CJK Save/Export OK button titles classify cleanly as savePanel
+        for cjkSaveTitle in ["存储", "保存", "导出", "書き出す"] {
+            let localizedSave = AXDialogCandidate(
+                role: "AXSheet",
+                identifier: "open-panel",
+                okButtonTitle: cjkSaveTitle,
+                childIdentifiers: ["where popup", "OKButton", "CancelButton"],
+                hostBundleIdentifier: "com.apple.Preview"
+            )
+            #expect(DialogHeuristics.classify(localizedSave) == .savePanel)
+        }
     }
 
     @Test("Resolves jump targets for folders, Open-dialog file selection, Save-dialog enclosing folder, and Option+Return")

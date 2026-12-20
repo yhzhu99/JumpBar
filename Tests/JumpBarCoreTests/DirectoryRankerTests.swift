@@ -260,4 +260,118 @@ struct DirectoryRankerTests {
         #expect(dirItems.contains(where: { $0.name == "SubFolder" && $0.isDirectory }))
         #expect(dirItems.contains(where: { $0.name == "report.pdf" && !$0.isDirectory }))
     }
+
+    @Test("Deduplicates intra-index Tinycast symlinked directories and files by canonicalPath (P1-5)")
+    func deduplicatesIntraIndexCanonicalPaths() {
+        let dirReal = IndexedDirectory(
+            path: "/Volumes/SSD/projects/JumpBar",
+            canonicalPath: "/Volumes/SSD/projects/JumpBar",
+            homeDirectory: "/Users/alice"
+        )
+        let dirSym = IndexedDirectory(
+            path: "/Users/alice/LinkProjects/JumpBar",
+            canonicalPath: "/Volumes/SSD/projects/JumpBar",
+            homeDirectory: "/Users/alice"
+        )
+        var arena: [UInt8] = []
+        func appendFile(dirIdx: Int32, name: String) -> IndexedFile {
+            let off = Int32(arena.count)
+            arena.append(contentsOf: name.lowercased().utf8)
+            return IndexedFile(parentDirIndex: dirIdx, name: name, lowerNameOffset: off, lowerNameLength: Int32(arena.count) - off)
+        }
+        let snap = TinycastIndexSnapshot(
+            directories: [dirReal, dirSym],
+            files: [
+                appendFile(dirIdx: 0, name: "README.md"),
+                appendFile(dirIdx: 1, name: "README.md")
+            ],
+            fileLowerNameArena: arena
+        )
+
+        let dirResults = DirectoryRanker.rank(
+            context: RankingContext(query: "JumpBar", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(dirResults.filter { $0.isDirectory && $0.name == "JumpBar" }.count == 1)
+
+        let fileResults = DirectoryRanker.rank(
+            context: RankingContext(query: "readme.md", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(fileResults.filter { !$0.isDirectory && $0.name == "README.md" }.count == 1)
+    }
+
+    @Test("Handles multi-token slash queries, non-Latin-1 uppercase Unicode, exact-folder vs partial-file slash ranking, and malformed arena slices (P1-4, P2-1..P2-3)")
+    func reviewEdgeCases() {
+        let dirs = [
+            IndexedDirectory(path: "/Users/alice/projects/JumpBar/docs", canonicalPath: "/Users/alice/projects/JumpBar/docs", homeDirectory: "/Users/alice"),
+            IndexedDirectory(path: "/Users/alice/projects/JumpBar/docs/architecture", canonicalPath: "/Users/alice/projects/JumpBar/docs/architecture", homeDirectory: "/Users/alice"),
+            IndexedDirectory(path: "/Users/alice/Documents/Intl", canonicalPath: "/Users/alice/Documents/Intl", homeDirectory: "/Users/alice")
+        ]
+        var arena: [UInt8] = []
+        func makeFile(dirIdx: Int32, name: String) -> IndexedFile {
+            let off = Int32(arena.count)
+            arena.append(contentsOf: name.lowercased().utf8)
+            return IndexedFile(parentDirIndex: dirIdx, name: name, lowerNameOffset: off, lowerNameLength: Int32(arena.count) - off)
+        }
+        let snap = TinycastIndexSnapshot(
+            directories: dirs,
+            files: [
+                makeFile(dirIdx: 0, name: "architecture.md"),
+                makeFile(dirIdx: 2, name: "Привет.pdf"),
+                makeFile(dirIdx: 2, name: "Αθήνα.md")
+            ],
+            fileLowerNameArena: arena
+        )
+
+        // P2-1: Multi-token query containing a slash token ("docs/arch md") must still find architecture.md
+        let slashMulti = DirectoryRanker.rank(
+            context: RankingContext(query: "docs/arch md", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(slashMulti.first?.name == "architecture.md")
+        #expect(slashMulti.first?.isDirectory == false)
+
+        // P2-2: Non-Latin-1 uppercase Unicode filenames (Cyrillic, Greek) match lowercase queries cleanly
+        let cyrillic = DirectoryRanker.rank(
+            context: RankingContext(query: "привет", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(cyrillic.first?.name == "Привет.pdf")
+
+        let greek = DirectoryRanker.rank(
+            context: RankingContext(query: "αθήνα", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(greek.first?.name == "Αθήνα.md")
+
+        // P2-3: Mode 2 slash query ranks exact folder "docs/architecture" strictly above partial file "docs/architecture.md"
+        let exactFolderVsPartialFile = DirectoryRanker.rank(
+            context: RankingContext(query: "docs/architecture", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(exactFolderVsPartialFile.count >= 2)
+        #expect(exactFolderVsPartialFile[0].name == "architecture" && exactFolderVsPartialFile[0].isDirectory)
+        #expect(exactFolderVsPartialFile[1].name == "architecture.md" && !exactFolderVsPartialFile[1].isDirectory)
+
+        // Exact file slash query ("docs/architecture.md") still puts architecture.md #1
+        let exactFileSlash = DirectoryRanker.rank(
+            context: RankingContext(query: "docs/architecture.md", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(exactFileSlash.first?.name == "architecture.md" && exactFileSlash.first?.isDirectory == false)
+
+        // P1-4: Malformed out-of-bounds arena offsets or parentDirIndex in hand-crafted snapshots never crash
+        let badSnap = TinycastIndexSnapshot(
+            directories: [dirs[0]],
+            files: [
+                IndexedFile(parentDirIndex: 0, name: "bad.txt", lowerNameOffset: -5, lowerNameLength: 10),
+                IndexedFile(parentDirIndex: 0, name: "oob.txt", lowerNameOffset: 999, lowerNameLength: 10),
+                IndexedFile(parentDirIndex: 99, name: "badparent.txt", lowerNameOffset: 0, lowerNameLength: 3)
+            ],
+            fileLowerNameArena: Array("bad".utf8)
+        )
+        let safeRes = DirectoryRanker.rank(
+            context: RankingContext(query: "bad", tinycastIndex: badSnap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(safeRes.allSatisfy { $0.isDirectory })
+
+        let safeUnicodeRes = DirectoryRanker.rank(
+            context: RankingContext(query: "при", tinycastIndex: badSnap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(safeUnicodeRes.isEmpty)
+    }
 }
