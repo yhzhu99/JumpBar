@@ -276,7 +276,14 @@ public enum TinycastIndexReader {
             files.reserveCapacity(estimatedFiles)
 
             var fileLowerNameArena: [UInt8] = []
-            fileLowerNameArena.reserveCapacity(min(stringBlobSize * 2, estimatedFiles * 24))
+            fileLowerNameArena.reserveCapacity(min(stringBlobSize + (stringBlobSize >> 2), maxArenaBytes))
+
+            // Deduplicate UTF-8 String decoding and lowercase arena storage per unique `nameID`.
+            var decodedNameCache = [String?](repeating: nil, count: nameCount)
+            var arenaOffsetCache = [Int32](repeating: -1, count: nameCount)
+            var arenaLengthCache = [Int32](repeating: 0, count: nameCount)
+            var lowerScratch: [UInt8] = []
+            lowerScratch.reserveCapacity(256)
 
             let normalizedHome = PathUtilities.normalizePath(homeDirectory, homeDirectory: homeDirectory)
             var visited = [Bool](repeating: false, count: nodeCount)
@@ -340,8 +347,15 @@ public enum TinycastIndexReader {
                     let slice = try readNameSlice(nameID: childNameID)
                     guard slice.count > 0 else { continue }
 
-                    let ptr = UnsafeBufferPointer(start: blobBase.advanced(by: slice.start), count: slice.count)
-                    let childName = String(decoding: ptr, as: UTF8.self)
+                    let childName: String
+                    if let cached = decodedNameCache[childNameID] {
+                        childName = cached
+                    } else {
+                        let ptr = UnsafeBufferPointer(start: blobBase.advanced(by: slice.start), count: slice.count)
+                        let decoded = String(decoding: ptr, as: UTF8.self)
+                        decodedNameCache[childNameID] = decoded
+                        childName = decoded
+                    }
 
                     if isDirectory(nodeID: childID) {
                         let childPath = basePrefix + "/" + childName
@@ -354,31 +368,55 @@ public enum TinycastIndexReader {
                             depth: frame.depth + 1
                         ))
                     } else {
-                        // Fast zero-Unicode-overhead ASCII lowercasing directly into bounded contiguous arena.
-                        var isPureASCII = true
-                        for i in 0..<slice.count {
-                            if ptr[i] >= 0x80 {
-                                isPureASCII = false
-                                break
-                            }
-                        }
-                        let lowerOff = Int32(fileLowerNameArena.count)
-                        if isPureASCII {
-                            guard slice.count <= maxArenaBytes - fileLowerNameArena.count else {
-                                throw TinycastIndexError.outOfBoundsReference("fileLowerNameArena exceeds limit")
-                            }
-                            for i in 0..<slice.count {
-                                let b = ptr[i]
-                                fileLowerNameArena.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
-                            }
+                        let lowerOff: Int32
+                        let lowerLen: Int32
+                        let cachedOff = arenaOffsetCache[childNameID]
+                        if cachedOff >= 0 {
+                            lowerOff = cachedOff
+                            lowerLen = arenaLengthCache[childNameID]
                         } else {
-                            let lowerUTF8 = childName.lowercased().utf8
-                            guard lowerUTF8.count <= maxArenaBytes - fileLowerNameArena.count else {
-                                throw TinycastIndexError.outOfBoundsReference("fileLowerNameArena exceeds limit")
+                            let ptr = UnsafeBufferPointer(start: blobBase.advanced(by: slice.start), count: slice.count)
+                            var needsUnicodeLower = false
+                            lowerScratch.removeAll(keepingCapacity: true)
+                            var bi = 0
+                            let bCount = slice.count
+                            while bi < bCount {
+                                let b = ptr[bi]
+                                if b < 0x80 {
+                                    lowerScratch.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
+                                    bi &+= 1
+                                } else if b >= 0xE3 && b <= 0xE9 && bi + 2 < bCount
+                                    && (ptr[bi &+ 1] & 0xC0) == 0x80
+                                    && (ptr[bi &+ 2] & 0xC0) == 0x80 {
+                                    // U+3000..U+9FFF (CJK Ideographs/Kana/Punctuation) is 100% caseless in Unicode.
+                                    lowerScratch.append(b)
+                                    lowerScratch.append(ptr[bi &+ 1])
+                                    lowerScratch.append(ptr[bi &+ 2])
+                                    bi &+= 3
+                                } else {
+                                    needsUnicodeLower = true
+                                    break
+                                }
                             }
-                            fileLowerNameArena.append(contentsOf: lowerUTF8)
+                            let newOff = Int32(fileLowerNameArena.count)
+                            if !needsUnicodeLower {
+                                guard lowerScratch.count <= maxArenaBytes - fileLowerNameArena.count else {
+                                    throw TinycastIndexError.outOfBoundsReference("fileLowerNameArena exceeds limit")
+                                }
+                                fileLowerNameArena.append(contentsOf: lowerScratch)
+                            } else {
+                                let lowerUTF8 = childName.lowercased().utf8
+                                guard lowerUTF8.count <= maxArenaBytes - fileLowerNameArena.count else {
+                                    throw TinycastIndexError.outOfBoundsReference("fileLowerNameArena exceeds limit")
+                                }
+                                fileLowerNameArena.append(contentsOf: lowerUTF8)
+                            }
+                            let newLen = Int32(fileLowerNameArena.count) - newOff
+                            arenaOffsetCache[childNameID] = newOff
+                            arenaLengthCache[childNameID] = newLen
+                            lowerOff = newOff
+                            lowerLen = newLen
                         }
-                        let lowerLen = Int32(fileLowerNameArena.count) - lowerOff
                         let fileMtime = TimeInterval(readUInt32LE(base, at: mtimesOff + childID * 4))
                         files.append(
                             IndexedFile(
@@ -412,20 +450,12 @@ public enum TinycastIndexReader {
 
     @inline(__always)
     private static func readUInt32LE(_ base: UnsafeRawPointer, at offset: Int) -> UInt32 {
-        var val: UInt32 = 0
-        withUnsafeMutableBytes(of: &val) { dst in
-            dst.copyMemory(from: UnsafeRawBufferPointer(start: base.advanced(by: offset), count: 4))
-        }
-        return UInt32(littleEndian: val)
+        UInt32(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
     }
 
     @inline(__always)
     private static func readUInt64LE(_ base: UnsafeRawPointer, at offset: Int) -> UInt64 {
-        var val: UInt64 = 0
-        withUnsafeMutableBytes(of: &val) { dst in
-            dst.copyMemory(from: UnsafeRawBufferPointer(start: base.advanced(by: offset), count: 8))
-        }
-        return UInt64(littleEndian: val)
+        UInt64(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
     }
 
     @inline(__always)
