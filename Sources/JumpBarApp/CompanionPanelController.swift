@@ -13,10 +13,15 @@ final class JumpBarPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if let textView = firstResponder as? NSTextView, !textView.hasMarkedText() {
-            let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
-            let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
+        // Prevent an accidental ⌘Q (directly above ⌘A) in the docked search bar from terminating JumpBar.
+        if mods == .command && chars == "q" {
+            return true
+        }
+
+        if let textView = firstResponder as? NSTextView, !textView.hasMarkedText() {
             switch (mods, chars) {
             case (.command, "a"):
                 textView.selectAll(nil)
@@ -33,11 +38,15 @@ final class JumpBarPanel: NSPanel {
             case (.command, "z"):
                 if let undoManager = textView.undoManager, undoManager.canUndo {
                     undoManager.undo()
+                    // Notify NSTextField without calling didChangeText() (which breaks undo coalescing
+                    // and can wipe NSUndoManager's redo stack after paste/cut undo).
+                    NotificationCenter.default.post(name: NSText.didChangeNotification, object: textView)
                 }
                 return true
             case ([.command, .shift], "z"):
                 if let undoManager = textView.undoManager, undoManager.canRedo {
                     undoManager.redo()
+                    NotificationCenter.default.post(name: NSText.didChangeNotification, object: textView)
                 }
                 return true
             default:

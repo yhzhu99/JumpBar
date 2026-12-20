@@ -11,21 +11,26 @@ protocol ResultsPopoverViewDelegate: AnyObject {
     func resultsViewDidRequestPinCurrentFolder()
 }
 
-/// Fast, zero-disk-stat in-memory cache of native macOS file-type icons keyed by lowercased extension.
+/// Fast, zero-disk-stat bounded in-memory cache of native macOS file-type icons keyed by lowercased extension.
 @MainActor
 private final class FileIconCache {
     static let shared = FileIconCache()
 
-    private var cache: [String: NSImage] = [:]
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 256
+        return c
+    }()
 
     func icon(forExtension rawExtension: String) -> NSImage {
-        let key = rawExtension.lowercased()
-        if let cached = cache[key] {
+        let key = rawExtension.lowercased() as NSString
+        if let cached = cache.object(forKey: key) {
             return cached
         }
-        let utType: UTType = key.isEmpty ? .data : (UTType(filenameExtension: key) ?? .data)
+        let ext = key as String
+        let utType: UTType = ext.isEmpty ? .data : (UTType(filenameExtension: ext) ?? .data)
         let image = NSWorkspace.shared.icon(for: utType)
-        cache[key] = image
+        cache.setObject(image, forKey: key)
         return image
     }
 }

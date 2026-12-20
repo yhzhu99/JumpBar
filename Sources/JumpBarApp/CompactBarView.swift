@@ -573,6 +573,11 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
     }
 
     private func handleCommandEvent(_ event: NSEvent) -> Bool {
+        // Respect active CJK/Rime IME composition: never intercept keys while marked text exists.
+        if let editor = searchField.currentEditor() as? NSTextView, editor.hasMarkedText() {
+            return false
+        }
+
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
