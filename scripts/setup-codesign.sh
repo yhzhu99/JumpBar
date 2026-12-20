@@ -25,6 +25,7 @@ CN = $CERT_NAME
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = critical, codeSigning
+subjectKeyIdentifier = hash
 EOF
 
 openssl req -x509 -newkey rsa:2048 -nodes \
@@ -34,12 +35,12 @@ openssl req -x509 -newkey rsa:2048 -nodes \
     -config "$TMP_DIR/cert.cfg" \
     >/dev/null 2>&1
 
-openssl pkcs12 -export \
-    -inkey "$TMP_DIR/key.pem" \
-    -in "$TMP_DIR/cert.pem" \
-    -out "$TMP_DIR/identity.p12" \
-    -passout pass:jumpbar-local \
-    >/dev/null 2>&1
+PKCS12_ARGS=(-export -inkey "$TMP_DIR/key.pem" -in "$TMP_DIR/cert.pem" -out "$TMP_DIR/identity.p12" -passout pass:jumpbar-local)
+if openssl version 2>/dev/null | grep -q '^OpenSSL 3'; then
+    PKCS12_ARGS+=(-legacy)
+fi
+
+openssl pkcs12 "${PKCS12_ARGS[@]}" >/dev/null 2>&1
 
 security import "$TMP_DIR/identity.p12" \
     -k "$KEYCHAIN" \
@@ -47,7 +48,12 @@ security import "$TMP_DIR/identity.p12" \
     -T /usr/bin/codesign \
     -T /usr/bin/security >/dev/null
 
-security add-trusted-cert -d -r trustRoot -p codeSign -k "$KEYCHAIN" "$TMP_DIR/cert.pem"
+security add-trusted-cert -r trustRoot -p codeSign -k "$KEYCHAIN" "$TMP_DIR/cert.pem"
+
+if ! security find-identity -v -p codesigning "$KEYCHAIN" | grep -Fq "\"$CERT_NAME\""; then
+    echo "Error: Imported certificate \"$CERT_NAME\" was not verified as a valid codesigning identity in $KEYCHAIN." >&2
+    exit 1
+fi
 
 echo "Created and trusted local code signing identity: \"$CERT_NAME\""
 echo "macOS Accessibility permissions will now persist across local rebuilds."
