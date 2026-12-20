@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Errors thrown while validating or decoding Tinycast's binary `FileIndex/index.bin`.
@@ -437,8 +438,9 @@ public enum TinycastIndexReader {
 
 /// Thread-safe, lazy-reloading provider over Tinycast's `FileIndex/index.bin` (both folders and files).
 ///
-/// Performs zero background disk crawling. Only inspects file `mtime` and `size` on demand
-/// (throttled) and parses `index.bin` read-only off the main thread when the file changes.
+/// Performs zero background disk crawling. Watches `FileIndex/` for atomic index updates via a
+/// lightweight `DispatchSource` (when started), reads `index.bin` safely into heap memory (avoiding
+/// cross-process `mmap` `SIGBUS`), and preserves the last known-good snapshot across transient errors.
 public final class TinycastIndexStore: @unchecked Sendable {
     private struct FileFingerprint: Equatable {
         let path: String
@@ -448,17 +450,29 @@ public final class TinycastIndexStore: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private let loadLock = NSLock()
+    private let watchQueue = DispatchQueue(label: "com.yhzhu99.JumpBar.TinycastWatch", qos: .utility)
 
     private let homeDirectory: String
     private let minStatInterval: TimeInterval
+    private let transientRetryBackoff: TimeInterval = 0.5
+    private let sustainedErrorThreshold = 3
 
     private var cachedIndex: TinycastIndexSnapshot = .empty
     private var cachedFingerprint: FileFingerprint?
     private var cachedStatus: TinycastIndexStatus
     private var lastStatTime: Date = .distantPast
+    private var consecutiveErrors: Int = 0
     private var enabled: Bool
     private var indexPath: String
     private var configGeneration: UInt64 = 0
+
+    // Directory watcher state (accessed exclusively on `watchQueue`)
+    private var isWatching = false
+    private var watchDebounceSeconds: TimeInterval = 0.25
+    private var watchOnReload: (@Sendable (TinycastIndexStatus) -> Void)?
+    private var dirWatcher: DispatchSourceFileSystemObject?
+    private var watchedDirectoryPath: String?
+    private var watchDebounceWork: DispatchWorkItem?
 
     public init(
         indexPath: String = JumpBarConfig.defaultTinycastIndexPath,
@@ -475,18 +489,48 @@ public final class TinycastIndexStore: @unchecked Sendable {
             : .disabled(indexPath: self.indexPath)
     }
 
+    deinit {
+        watchDebounceWork?.cancel()
+        dirWatcher?.cancel()
+    }
+
+    /// Starts watching the parent `FileIndex/` directory for atomic index replacements.
+    public func startWatching(
+        debounceSeconds: TimeInterval = 0.25,
+        onReload: @escaping @Sendable (TinycastIndexStatus) -> Void
+    ) {
+        watchQueue.async { [weak self] in
+            guard let self else { return }
+            self.isWatching = true
+            self.watchDebounceSeconds = max(0.05, debounceSeconds)
+            self.watchOnReload = onReload
+            self.reconcileDirectoryWatcherOnWatchQueue()
+        }
+    }
+
+    /// Stops watching the parent `FileIndex/` directory and releases its file descriptor.
+    public func stopWatching() {
+        watchQueue.async { [weak self] in
+            guard let self else { return }
+            self.isWatching = false
+            self.watchOnReload = nil
+            self.teardownDirectoryWatcherOnWatchQueue()
+        }
+    }
+
     /// Updates enabled state or custom index file path without triggering disk scanning.
     /// Increments `configGeneration` so any in-flight background load cannot overwrite newer settings.
     public func configure(enabled: Bool, indexPath: String) {
         let normalized = PathUtilities.normalizePath(indexPath, homeDirectory: homeDirectory)
-        stateLock.withLock {
+        let didChange: Bool = stateLock.withLock {
             let pathChanged = (normalized != self.indexPath)
             let enabledChanged = (enabled != self.enabled)
-            guard pathChanged || enabledChanged else { return }
+            guard pathChanged || enabledChanged else { return false }
 
             self.configGeneration &+= 1
             self.enabled = enabled
             self.indexPath = normalized
+            self.consecutiveErrors = 0
             if !enabled {
                 self.cachedIndex = .empty
                 self.cachedFingerprint = nil
@@ -496,6 +540,13 @@ public final class TinycastIndexStore: @unchecked Sendable {
                 self.cachedFingerprint = nil
                 self.lastStatTime = .distantPast
                 self.cachedStatus = .notFound(expectedPath: normalized)
+            }
+            return true
+        }
+
+        if didChange {
+            watchQueue.async { [weak self] in
+                self?.reconcileDirectoryWatcherOnWatchQueue()
             }
         }
     }
@@ -511,107 +562,256 @@ public final class TinycastIndexStore: @unchecked Sendable {
     /// Deduplicates concurrent parses via `loadLock` and validates `configGeneration` before committing.
     @discardableResult
     public func refreshIfNeeded(force: Bool = false) -> TinycastIndexStatus {
+        refreshInternal(forceParse: force, bypassStatThrottle: force).status
+    }
+
+    private func refreshInternal(
+        forceParse: Bool,
+        bypassStatThrottle: Bool
+    ) -> (status: TinycastIndexStatus, changed: Bool) {
         let quickResult: TinycastIndexStatus? = stateLock.withLock {
             if !enabled {
                 cachedStatus = .disabled(indexPath: indexPath)
                 return cachedStatus
             }
-            if !force,
+            if !bypassStatThrottle,
                cachedFingerprint != nil,
                Date().timeIntervalSince(lastStatTime) < minStatInterval {
                 return cachedStatus
             }
             return nil
         }
-        if let quickResult { return quickResult }
+        if let quickResult { return (quickResult, false) }
 
         loadLock.lock()
         defer { loadLock.unlock() }
 
         let now = Date()
-        let prep: (startGen: UInt64, path: String, prevFingerprint: FileFingerprint?, earlyStatus: TinycastIndexStatus?) = stateLock.withLock {
+        let prep: (
+            startGen: UInt64,
+            path: String,
+            prevFingerprint: FileFingerprint?,
+            hasPriorCache: Bool,
+            earlyStatus: TinycastIndexStatus?
+        ) = stateLock.withLock {
             if !enabled {
                 cachedStatus = .disabled(indexPath: indexPath)
-                return (configGeneration, indexPath, nil, cachedStatus)
+                return (configGeneration, indexPath, nil, false, cachedStatus)
             }
-            if !force,
+            if !bypassStatThrottle,
                cachedFingerprint != nil,
                now.timeIntervalSince(lastStatTime) < minStatInterval {
-                return (configGeneration, indexPath, cachedFingerprint, cachedStatus)
+                return (configGeneration, indexPath, cachedFingerprint, !cachedIndex.isEmpty, cachedStatus)
             }
             lastStatTime = now
-            return (configGeneration, indexPath, cachedFingerprint, nil)
+            return (configGeneration, indexPath, cachedFingerprint, !cachedIndex.isEmpty, nil)
         }
 
         if let early = prep.earlyStatus {
-            return early
+            return (early, false)
         }
 
         let startGen = prep.startGen
         let path = prep.path
         let fm = FileManager.default
 
-        func commitIfCurrent(
+        func commitSuccess(
             index: TinycastIndexSnapshot,
-            fingerprint: FileFingerprint?,
+            fingerprint: FileFingerprint,
             status: TinycastIndexStatus
-        ) -> TinycastIndexStatus {
+        ) -> (TinycastIndexStatus, Bool) {
             stateLock.withLock {
                 guard self.configGeneration == startGen, self.enabled, self.indexPath == path else {
-                    return self.cachedStatus
+                    return (self.cachedStatus, false)
                 }
+                let changed = (self.cachedFingerprint != fingerprint || self.cachedStatus != status)
                 self.cachedIndex = index
                 self.cachedFingerprint = fingerprint
                 self.cachedStatus = status
-                return status
+                self.consecutiveErrors = 0
+                return (status, changed)
             }
         }
 
-        guard fm.fileExists(atPath: path) else {
-            return commitIfCurrent(index: .empty, fingerprint: nil, status: .notFound(expectedPath: path))
+        func commitNotFound() -> (TinycastIndexStatus, Bool) {
+            stateLock.withLock {
+                guard self.configGeneration == startGen, self.enabled, self.indexPath == path else {
+                    return (self.cachedStatus, false)
+                }
+                let nextStatus: TinycastIndexStatus = .notFound(expectedPath: path)
+                let changed = (self.cachedStatus != nextStatus || !self.cachedIndex.isEmpty)
+                self.cachedIndex = .empty
+                self.cachedFingerprint = nil
+                self.cachedStatus = nextStatus
+                self.consecutiveErrors = 0
+                return (nextStatus, changed)
+            }
         }
 
-        let attrs: [FileAttributeKey: Any]
-        do {
-            attrs = try fm.attributesOfItem(atPath: path)
-        } catch {
-            return commitIfCurrent(
-                index: .empty,
-                fingerprint: nil,
-                status: .incompatible(reason: error.localizedDescription, indexPath: path)
-            )
+        func commitTransientOrSustainedError(reason: String) -> (TinycastIndexStatus, Bool) {
+            stateLock.withLock {
+                guard self.configGeneration == startGen, self.enabled, self.indexPath == path else {
+                    return (self.cachedStatus, false)
+                }
+                self.consecutiveErrors += 1
+                // Allow a quicker retry after short backoff instead of waiting full `minStatInterval`.
+                let backoffLead = max(0, self.minStatInterval - self.transientRetryBackoff)
+                self.lastStatTime = Date().addingTimeInterval(-backoffLead)
+
+                if !self.cachedIndex.isEmpty {
+                    // Never destructively wipe a known-good index snapshot on transient rewrite/read errors.
+                    JumpBarLog.tinycast.warning(
+                        "Transient Tinycast index error #\(self.consecutiveErrors, privacy: .public) (\(reason, privacy: .public)); preserving \(self.cachedIndex.directories.count, privacy: .public) dirs / \(self.cachedIndex.files.count, privacy: .public) files"
+                    )
+                    if self.consecutiveErrors >= self.sustainedErrorThreshold {
+                        let nextStatus: TinycastIndexStatus = .incompatible(reason: reason, indexPath: path)
+                        let changed = (self.cachedStatus != nextStatus)
+                        self.cachedStatus = nextStatus
+                        return (nextStatus, changed)
+                    }
+                    return (self.cachedStatus, false)
+                }
+
+                JumpBarLog.tinycast.error("Tinycast index unreadable: \(reason, privacy: .public)")
+                let nextStatus: TinycastIndexStatus = .incompatible(reason: reason, indexPath: path)
+                let changed = (self.cachedStatus != nextStatus)
+                self.cachedFingerprint = nil
+                self.cachedStatus = nextStatus
+                return (nextStatus, changed)
+            }
         }
 
-        let mtime = (attrs[.modificationDate] as? Date) ?? .distantPast
-        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        let currentFingerprint = FileFingerprint(path: path, modificationDate: mtime, fileSize: size)
-
-        if !force && currentFingerprint == prep.prevFingerprint {
-            return stateLock.withLock { cachedStatus }
+        // Handle brief non-atomic unlink+rename gracefully before declaring notFound.
+        if !fm.fileExists(atPath: path) {
+            if prep.hasPriorCache {
+                Thread.sleep(forTimeInterval: 0.015)
+            }
+            if !fm.fileExists(atPath: path) {
+                JumpBarLog.tinycast.info("Tinycast index not found on disk")
+                return commitNotFound()
+            }
         }
 
-        do {
-            let data = try Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])
-            let parsed = try TinycastIndexReader.parseIndex(from: data, homeDirectory: homeDirectory)
-            let status = TinycastIndexStatus.connected(
-                directoryCount: parsed.index.directories.count,
-                fileCount: parsed.index.files.count,
-                updatedAt: parsed.header.updatedAt ?? mtime,
-                indexPath: path
-            )
-            return commitIfCurrent(index: parsed.index, fingerprint: currentFingerprint, status: status)
-        } catch let err as TinycastIndexError {
-            return commitIfCurrent(
-                index: .empty,
-                fingerprint: nil,
-                status: .incompatible(reason: err.description, indexPath: path)
-            )
-        } catch {
-            return commitIfCurrent(
-                index: .empty,
-                fingerprint: nil,
-                status: .incompatible(reason: error.localizedDescription, indexPath: path)
-            )
+        // Attempt stat + heap read + parse, retrying once after 25ms if a prior cache exists
+        // and we hit a mid-write race.
+        let maxAttempts = prep.hasPriorCache ? 2 : 1
+        var lastErrorReason = "unknown read error"
+
+        for attempt in 1...maxAttempts {
+            do {
+                let attrs = try fm.attributesOfItem(atPath: path)
+                let mtime = (attrs[.modificationDate] as? Date) ?? .distantPast
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let currentFingerprint = FileFingerprint(path: path, modificationDate: mtime, fileSize: size)
+
+                if !forceParse && currentFingerprint == prep.prevFingerprint {
+                    let current = stateLock.withLock { () -> TinycastIndexStatus in
+                        self.consecutiveErrors = 0
+                        return self.cachedStatus
+                    }
+                    return (current, false)
+                }
+
+                // Read directly into heap memory (no `.mappedIfSafe`) to eliminate cross-process SIGBUS risk.
+                let start = CFAbsoluteTimeGetCurrent()
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let parsed = try TinycastIndexReader.parseIndex(from: data, homeDirectory: homeDirectory)
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+                let status = TinycastIndexStatus.connected(
+                    directoryCount: parsed.index.directories.count,
+                    fileCount: parsed.index.files.count,
+                    updatedAt: parsed.header.updatedAt ?? mtime,
+                    indexPath: path
+                )
+                JumpBarLog.tinycast.info(
+                    "Loaded Tinycast index: \(parsed.index.directories.count, privacy: .public) dirs, \(parsed.index.files.count, privacy: .public) files in \(elapsedMs, format: .fixed(precision: 1)) ms"
+                )
+                let committed = commitSuccess(index: parsed.index, fingerprint: currentFingerprint, status: status)
+                watchQueue.async { [weak self] in
+                    guard let self, self.isWatching, self.dirWatcher == nil else { return }
+                    self.reconcileDirectoryWatcherOnWatchQueue()
+                }
+                return committed
+            } catch let err as TinycastIndexError {
+                lastErrorReason = err.description
+            } catch {
+                lastErrorReason = error.localizedDescription
+            }
+
+            if attempt < maxAttempts {
+                Thread.sleep(forTimeInterval: 0.025)
+            }
         }
+
+        return commitTransientOrSustainedError(reason: lastErrorReason)
+    }
+
+    // MARK: - FileIndex Directory Watcher (watchQueue only)
+
+    private func reconcileDirectoryWatcherOnWatchQueue() {
+        guard isWatching else {
+            teardownDirectoryWatcherOnWatchQueue()
+            return
+        }
+
+        let (isEnabled, currentIndexPath) = stateLock.withLock { (enabled, indexPath) }
+        guard isEnabled, !currentIndexPath.isEmpty else {
+            teardownDirectoryWatcherOnWatchQueue()
+            return
+        }
+
+        let dirPath = URL(fileURLWithPath: currentIndexPath).deletingLastPathComponent().path
+        if dirWatcher != nil && watchedDirectoryPath == dirPath {
+            return
+        }
+
+        teardownDirectoryWatcherOnWatchQueue()
+
+        let fd = open(dirPath, O_EVTONLY)
+        guard fd >= 0 else {
+            JumpBarLog.tinycast.debug("Tinycast FileIndex directory unavailable for watching (errno=\(errno, privacy: .public))")
+            return
+        }
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .extend, .attrib],
+            queue: watchQueue
+        )
+        source.setEventHandler { [weak self] in
+            self?.scheduleWatchReloadOnWatchQueue()
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        source.resume()
+
+        self.dirWatcher = source
+        self.watchedDirectoryPath = dirPath
+        JumpBarLog.tinycast.debug("Started FileIndex directory watcher")
+    }
+
+    private func teardownDirectoryWatcherOnWatchQueue() {
+        watchDebounceWork?.cancel()
+        watchDebounceWork = nil
+        if let watcher = dirWatcher {
+            watcher.cancel()
+            dirWatcher = nil
+        }
+        watchedDirectoryPath = nil
+    }
+
+    private func scheduleWatchReloadOnWatchQueue() {
+        watchDebounceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isWatching else { return }
+            let callback = self.watchOnReload
+            let result = self.refreshInternal(forceParse: false, bypassStatThrottle: true)
+            if result.changed, let callback {
+                callback(result.status)
+            }
+        }
+        watchDebounceWork = work
+        watchQueue.asyncAfter(deadline: .now() + watchDebounceSeconds, execute: work)
     }
 }
