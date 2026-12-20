@@ -72,6 +72,7 @@ struct CoreSubsystemsTests {
         #expect(PathUtilities.isDirectPathQuery("~/Desktop"))
         #expect(PathUtilities.isDirectPathQuery("/Volumes/SSD"))
         #expect(!PathUtilities.isDirectPathQuery("desktop"))
+        #expect(!PathUtilities.directoryExists("/Volumes/JumpBarNonExistentVolume_XYZ/nested"))
     }
 
     @Test("ConfigStore persists favorites, jump history, and ignored apps across reloads")
@@ -91,6 +92,7 @@ struct CoreSubsystemsTests {
         store1.recordJump(path: "/tmp", appBundleIdentifier: "com.apple.TextEdit")
         store1.recordJump(path: "/tmp", appBundleIdentifier: "com.apple.TextEdit")
         store1.addIgnoredApp(bundleIdentifier: "com.example.App", displayName: "Example")
+        store1.flushPendingWrites()
 
         let store2 = ConfigStore(configURL: url, resolveBookmarks: false)
         #expect(store2.isFavorite(path: "/tmp"))
@@ -101,5 +103,6 @@ struct CoreSubsystemsTests {
         let unpinned = store2.toggleFavorite(path: "/tmp", createBookmark: false)
         #expect(unpinned == false)
         #expect(!store2.isFavorite(path: "/tmp"))
+        store2.flushPendingWrites()
     }
 }

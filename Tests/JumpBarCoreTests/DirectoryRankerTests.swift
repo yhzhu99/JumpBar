@@ -84,6 +84,40 @@ struct DirectoryRankerTests {
         let missingSections = DirectoryRanker.rank(context: missingCtx)
         #expect(missingSections.first?.kind == .directPath)
         #expect(missingSections.first?.items.first?.exists == false)
+
+        // P1-8 regression: full home-prefix direct paths (`/Users/<user>/...`) match abbreviated `~/...` completions
+        let fullHomeCtx = RankingContext(
+            query: tmpDir.path + "/",
+            homeDirectory: tmpDir.path
+        )
+        let fullHomeSections = DirectoryRanker.rank(context: fullHomeCtx)
+        let fullHomeItems = fullHomeSections.flatMap(\.items)
+        #expect(fullHomeItems.contains(where: { $0.name == "AlphaFolder" }))
+
+        let fullHomePrefixCtx = RankingContext(
+            query: tmpDir.path + "/Alp",
+            homeDirectory: tmpDir.path
+        )
+        let fullHomePrefixItems = DirectoryRanker.rank(context: fullHomePrefixCtx).flatMap(\.items)
+        #expect(fullHomePrefixItems.contains(where: { $0.name == "AlphaFolder" }))
+    }
+
+    @Test("Single-character fuzzy query across 10,000 Tinycast directories uses fast path cleanly")
+    func singleCharQueryFastPath() {
+        var dirs: [IndexedDirectory] = []
+        dirs.reserveCapacity(10_000)
+        for i in 0..<10_000 {
+            let path = (i == 5555)
+                ? "/Volumes/SSD/projects/SourceTree"
+                : "/Volumes/SSD/archive/bucket-\(i / 100)/folder-item-\(i)"
+            dirs.append(IndexedDirectory(path: path, canonicalPath: path, homeDirectory: "/Users/alice"))
+        }
+
+        let ctx = RankingContext(query: "s", tinycastDirectories: dirs, homeDirectory: "/Users/alice")
+        let sections = DirectoryRanker.rank(context: ctx)
+        let items = sections.flatMap(\.items)
+        #expect(!items.isEmpty)
+        #expect(items.first?.matchedNameIndices.isEmpty == false)
     }
 
     @Test("Searches 10,000 Tinycast directories rapidly in memory")

@@ -257,6 +257,75 @@ struct TinycastIndexReaderTests {
         #expect(throws: TinycastIndexError.self) {
             try TinycastIndexReader.parseDirectories(from: corruptNameID)
         }
+
+        // P0-2 regression: huge nodeCount near Int.max must throw corruptHeader instead of SIGTRAP overflow
+        var overflowHeader = Data(repeating: 0, count: 96)
+        overflowHeader.replaceSubrange(0..<8, with: "TCFIDX01".utf8)
+        var ver = UInt32(2).littleEndian
+        var rootC = UInt32(1).littleEndian
+        var hugeNodes = UInt64(Int.max - 10).littleEndian
+        var one = UInt64(1).littleEndian
+        withUnsafeBytes(of: &ver) { overflowHeader.replaceSubrange(8..<12, with: $0) }
+        withUnsafeBytes(of: &rootC) { overflowHeader.replaceSubrange(12..<16, with: $0) }
+        withUnsafeBytes(of: &hugeNodes) { overflowHeader.replaceSubrange(16..<24, with: $0) }
+        withUnsafeBytes(of: &one) { overflowHeader.replaceSubrange(24..<32, with: $0) }
+        #expect(throws: TinycastIndexError.self) {
+            try TinycastIndexReader.parseDirectories(from: overflowHeader)
+        }
+    }
+
+    @Test("Resolves symlinked root canonicalPath onto descendants for symlink deduplication")
+    func resolvesSymlinkedRootCanonicalPath() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-sym-\(UUID().uuidString)", isDirectory: true)
+        let realRoot = tmpDir.appendingPathComponent("RealRoot", isDirectory: true)
+        let sub = realRoot.appendingPathComponent("SubDir", isDirectory: true)
+        let symLink = tmpDir.appendingPathComponent("LinkRoot", isDirectory: false)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symLink, withDestinationURL: realRoot)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let data = buildIndexData(roots: [
+            SyntheticNode(name: symLink.path, isDir: true, children: [
+                SyntheticNode(name: "SubDir", isDir: true)
+            ])
+        ])
+        let parsed = try TinycastIndexReader.parseDirectories(from: data)
+        let subEntry = try #require(parsed.directories.first { $0.name == "SubDir" })
+        let expectedCanon = PathUtilities.canonicalPath(sub.path)
+        #expect(subEntry.canonicalPath == expectedCanon)
+    }
+
+    @Test("TinycastIndexStore generation guard prevents stale reloads from clobbering configure(enabled: false)")
+    func storeGenerationGuardUnderConcurrency() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-race-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let indexURL = tmpDir.appendingPathComponent("index.bin")
+        let data = buildIndexData(roots: [
+            SyntheticNode(name: "/Users/alice/Docs", isDir: true, children: [
+                SyntheticNode(name: "Sub", isDir: true)
+            ])
+        ])
+        try data.write(to: indexURL)
+
+        let store = TinycastIndexStore(indexPath: indexURL.path, enabled: true, minStatInterval: 0)
+        let group = DispatchGroup()
+        for _ in 0..<8 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = store.refreshIfNeeded(force: true)
+                group.leave()
+            }
+        }
+        store.configure(enabled: false, indexPath: indexURL.path)
+        group.wait()
+
+        let finalSnap = store.snapshot()
+        #expect(finalSnap.status == .disabled(indexPath: indexURL.path))
+        #expect(finalSnap.directories.isEmpty)
     }
 
     @Test("TinycastIndexStore lazily reloads on mtime/size change and reports missing file cleanly")
