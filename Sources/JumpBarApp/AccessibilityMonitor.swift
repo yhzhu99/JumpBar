@@ -14,6 +14,7 @@ final class AccessibilityMonitor {
     private let isAppIgnored: (String) -> Bool
     private var isRunning = false
     private var isPaused = false
+    private var isJumpInProgress = false
 
     // Host app AXObserver
     private var observedPID: pid_t = 0
@@ -128,6 +129,13 @@ final class AccessibilityMonitor {
             clearActiveDialog()
         } else {
             refreshNow()
+        }
+    }
+
+    func setJumpInProgress(_ inProgress: Bool) {
+        isJumpInProgress = inProgress
+        if !inProgress {
+            scheduleCoalescedRefresh(delay: 0.08)
         }
     }
 

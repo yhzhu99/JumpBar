@@ -44,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var isPaused = false
+    private var isJumpInProgress = false
+    private var dialogGeneration: UInt64 = 0
     private var activeDialog: ActiveDialogSnapshot?
     private var lastQuickSwitchDate: Date = .distantPast
     private var lastQuickSwitchPath: String?
@@ -245,6 +247,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Dialog Lifecycle
 
     private func handleDialogChanged(_ snapshot: ActiveDialogSnapshot?) {
+        let didChangeDialog: Bool
+        switch (activeDialog, snapshot) {
+        case (nil, nil):
+            didChangeDialog = false
+        case (let prev?, let next?):
+            didChangeDialog = !prev.representsSameDialog(as: next)
+        default:
+            didChangeDialog = true
+        }
+        if didChangeDialog {
+            dialogGeneration &+= 1
+        }
         activeDialog = snapshot
 
         if let snapshot {
@@ -354,9 +368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let finderPaths = await self.finderBridge.fetchOpenWindows(forceRefresh: true)
             guard let chosenFolder = finderPaths.first else { return }
 
-            // Bring back the dialog's host app and jump straight into the clicked Finder folder!
-            NSRunningApplication(processIdentifier: targetDialog.hostPID)?.activate(options: [.activateAllWindows])
-            try? await Task.sleep(for: .milliseconds(70))
+            // `PathInjector` activates `targetDialog.hostPID` cleanly once and waits for focus handoff.
             self.performJump(to: chosenFolder, in: targetDialog)
         }
     }
@@ -373,19 +385,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         in dialog: ActiveDialogSnapshot,
         forceEnclosingFolder: Bool
     ) {
+        guard !isJumpInProgress else {
+            JumpBarLog.app.debug("Ignoring overlapping jump request while another jump is in flight")
+            return
+        }
+
         let target = DialogHeuristics.resolveJumpTarget(
             for: item,
             in: dialog.dialogKind,
             forceEnclosingFolder: forceEnclosingFolder
         )
+        let startGeneration = dialogGeneration
+        isJumpInProgress = true
+        accessibilityMonitor.setJumpInProgress(true)
 
         Task { [weak self] in
             guard let self else { return }
+            defer {
+                self.isJumpInProgress = false
+                self.accessibilityMonitor.setJumpInProgress(false)
+            }
+
             let result = await self.pathInjector.inject(
                 path: target.injectionPath,
                 hostPID: dialog.hostPID,
+                dialogElementPID: dialog.dialogElementPID,
                 requireDirectory: !target.isFileSelection
             )
+
+            let sameDialogActive = (self.dialogGeneration == startGeneration && self.activeDialog != nil)
+
             switch result {
             case .success:
                 // Always record the enclosing folder in Jump History so Recent stays clean and folder-oriented.
@@ -397,26 +426,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     target.historyDirectoryPath,
                     for: dialog.hostPID
                 )
-                self.panelController.showStatusToast(target.toastMessage)
+                if sameDialogActive {
+                    self.panelController.showStatusToast(target.toastMessage)
+                }
 
-            case .pathUnavailable:
-                self.panelController.showStatusToast(
-                    target.isFileSelection ? "File unavailable" : "Folder unavailable",
-                    isWarning: true
-                )
+            case .pathNotFound(let missingPath):
+                // Self-healing cleanup: prune confirmed-dead paths from history (never Favorites)
+                // and trigger an immediate background Tinycast reload.
+                let pruned = self.configStore.prunePathFromHistory(missingPath)
+                if pruned > 0 {
+                    self.panelController.notifySourcesUpdated()
+                }
+                self.reloadTinycastInBackground()
+                if sameDialogActive {
+                    self.panelController.showStatusToast(
+                        target.isFileSelection ? "File no longer exists" : "Folder no longer exists",
+                        isWarning: true
+                    )
+                }
 
             case .accessibilityNotTrusted:
-                self.panelController.showStatusToast("Enable Accessibility", isWarning: true)
+                if sameDialogActive {
+                    self.panelController.showStatusToast("Enable Accessibility", isWarning: true)
+                }
                 self.onboardingController.show()
 
             case .goToSheetDidNotAppear:
-                self.panelController.showStatusToast("Dialog did not respond to ⇧⌘G", isWarning: true)
+                if sameDialogActive {
+                    self.panelController.showStatusToast("Dialog did not respond to ⇧⌘G", isWarning: true)
+                }
 
-            case .failedToSetPath, .confirmTimedOut:
-                self.panelController.showStatusToast(
-                    target.isFileSelection ? "Could not select file" : "Could not switch folder",
-                    isWarning: true
-                )
+            case .failedToSetPath:
+                if sameDialogActive {
+                    self.panelController.showStatusToast("Could not type path into dialog", isWarning: true)
+                }
+
+            case .confirmTimedOut:
+                if sameDialogActive {
+                    self.panelController.showStatusToast("Dialog rejected path or timed out", isWarning: true)
+                }
+
+            case .cancelled:
+                JumpBarLog.app.debug("Jump cancelled after host dialog lost focus")
             }
         }
     }
