@@ -6,7 +6,7 @@ import JumpBarCore
 /// Result of a zero-clipboard, zero-IME `⇧⌘G` path injection into a macOS Open/Save dialog.
 enum PathInjectionResult: Sendable {
     case success(resolvedPath: String)
-    case directoryUnavailable(String)
+    case pathUnavailable(String)
     case accessibilityNotTrusted
     case goToSheetDidNotAppear
     case failedToSetPath
@@ -34,22 +34,27 @@ final class PathInjector: @unchecked Sendable {
         attributes: .concurrent
     )
 
-    /// Navigates the active file dialog belonging to `hostPID` directly to `targetPath`.
-    func inject(path rawPath: String, hostPID: pid_t) async -> PathInjectionResult {
+    /// Navigates the active file dialog belonging to `hostPID` directly to `targetPath`
+    /// (a directory path, or a full file path when selecting a file in an Open dialog).
+    func inject(path rawPath: String, hostPID: pid_t, requireDirectory: Bool = false) async -> PathInjectionResult {
         guard AXIsProcessTrusted() else {
             return .accessibilityNotTrusted
         }
 
         let normalized = PathUtilities.normalizePath(rawPath)
         guard !normalized.isEmpty else {
-            return .directoryUnavailable(rawPath)
+            return .pathUnavailable(rawPath)
         }
 
-        // Check volume/folder existence on a concurrent queue with a bounded timeout so a
+        // Check volume/path existence on a concurrent queue with a bounded timeout so a
         // stalled network share never wedges the serial `workQueue`.
-        let exists = await checkDirectoryExistsWithTimeout(normalized, timeoutSeconds: 0.35)
+        let exists = await checkPathExistsWithTimeout(
+            normalized,
+            requireDirectory: requireDirectory,
+            timeoutSeconds: 0.35
+        )
         guard exists else {
-            return .directoryUnavailable(normalized)
+            return .pathUnavailable(normalized)
         }
 
         // Ensure host app is frontmost before posting Shift+Cmd+G.
@@ -88,7 +93,11 @@ final class PathInjector: @unchecked Sendable {
         }
     }
 
-    private func checkDirectoryExistsWithTimeout(_ path: String, timeoutSeconds: TimeInterval) async -> Bool {
+    private func checkPathExistsWithTimeout(
+        _ path: String,
+        requireDirectory: Bool,
+        timeoutSeconds: TimeInterval
+    ) async -> Bool {
         await withCheckedContinuation { continuation in
             let once = OnceContinuation(continuation)
             let timer = DispatchSource.makeTimerSource(queue: probeQueue)
@@ -99,7 +108,7 @@ final class PathInjector: @unchecked Sendable {
             timer.resume()
 
             probeQueue.async {
-                let ok = PathUtilities.directoryExists(path)
+                let ok = PathUtilities.itemExists(path, requireDirectory: requireDirectory)
                 timer.cancel()
                 once.resumeOnce(ok)
             }

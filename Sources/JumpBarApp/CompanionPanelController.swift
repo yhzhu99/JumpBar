@@ -3,17 +3,57 @@ import JumpBarCore
 
 /// Non-activating floating panel that accepts key focus for search typing WITHOUT deactivating
 /// the underlying Open/Save dialog's host application.
+///
+/// Explicitly dispatches standard macOS text-editing shortcuts (`⌘A`, `⌘C`, `⌘V`, `⌘X`, `⌘Z`, `⇧⌘Z`)
+/// directly to the active `NSTextView` field editor because `.nonactivatingPanel` windows bypass
+/// `NSApp.mainMenu` while another host application remains active.
 @MainActor
 final class JumpBarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let textView = firstResponder as? NSTextView, !textView.hasMarkedText() {
+            let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+            switch (mods, chars) {
+            case (.command, "a"):
+                textView.selectAll(nil)
+                return true
+            case (.command, "c"):
+                textView.copy(nil)
+                return true
+            case (.command, "v"):
+                textView.paste(nil)
+                return true
+            case (.command, "x"):
+                textView.cut(nil)
+                return true
+            case (.command, "z"):
+                if let undoManager = textView.undoManager, undoManager.canUndo {
+                    undoManager.undo()
+                }
+                return true
+            case ([.command, .shift], "z"):
+                if let undoManager = textView.undoManager, undoManager.canRedo {
+                    undoManager.redo()
+                }
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 /// Coordinates the docked companion bar, expandable results popover, ranking updates,
 /// keyboard/mouse navigation, Quick Actions menu, and multi-display tracking of the active dialog.
 @MainActor
 final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarViewDelegate, ResultsPopoverViewDelegate {
-    var onJumpRequested: ((String, ActiveDialogSnapshot) -> Void)?
+    /// Invoked when the user selects a file or folder item (`forceEnclosingFolder == true` for `⌥↵` / folder button).
+    var onJumpRequested: ((DirectoryItem, ActiveDialogSnapshot, Bool) -> Void)?
     var onFavoriteToggled: ((String) -> Bool)?
     var onIgnoreHostApp: ((String, String) -> Void)?
     var onOpenPreferences: (() -> Void)?
@@ -257,12 +297,15 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         let cfg = configStore.config
         let appBundle = activeDialog?.hostBundleIdentifier
         let appHistory = appBundle.flatMap { cfg.perAppHistory[$0] } ?? []
-        let tinycastSnapshot = cfg.enableTinycastIndex ? tinycastStore.snapshot() : ([], .disabled(indexPath: cfg.resolvedTinycastIndexPath))
+        let tinycastSnapshot = cfg.enableTinycastIndex
+            ? tinycastStore.snapshot()
+            : (TinycastIndexSnapshot.empty, .disabled(indexPath: cfg.resolvedTinycastIndexPath))
         let zoxideItems = cfg.enableZoxide ? zoxideLoader.cachedSnapshot() : []
         let query = currentQuery
         let mode = filterMode
         let currentDir = activeDialog?.currentDirectoryPath
         let isCurrentDirPinned = currentDir.map { configStore.isFavorite(path: $0) } ?? false
+        let isSaveDialog = (activeDialog?.dialogKind == .savePanel)
 
         let context = RankingContext(
             query: query,
@@ -274,7 +317,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
             perAppHistory: appHistory,
             recentFinderHistory: cfg.recentFinderHistory,
             zoxideEntries: zoxideItems,
-            tinycastDirectories: tinycastSnapshot.directories
+            tinycastIndex: tinycastSnapshot.index
         )
 
         let tinycastStatus = tinycastSnapshot.status
@@ -288,7 +331,8 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
                     query: query,
                     mode: mode,
                     tinycastStatus: tinycastStatus,
-                    pinnableCurrentFolder: (mode == .favorites && !isCurrentDirPinned) ? currentDir : nil
+                    pinnableCurrentFolder: (mode == .favorites && !isCurrentDirPinned) ? currentDir : nil,
+                    isSaveDialog: isSaveDialog
                 )
             }
         }
@@ -299,7 +343,8 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         query: String,
         mode: BarFilterMode,
         tinycastStatus: TinycastIndexStatus,
-        pinnableCurrentFolder: String?
+        pinnableCurrentFolder: String?,
+        isSaveDialog: Bool
     ) {
         currentSections = sections
 
@@ -314,19 +359,20 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
                 if !tinycastStatus.isConnected {
                     emptyMessage = "No open Finder windows or recent folders yet.\nType a path starting with ~/ or /, or connect Tinycast in Preferences → Sources."
                 } else {
-                    emptyMessage = "Type to search \(tinycastStatus.directoryCount.formatted()) folders from Tinycast, or open a Finder window."
+                    emptyMessage = "Type to search \(tinycastStatus.totalCount.formatted()) files & folders from Tinycast, or open a Finder window."
                 }
             } else if !tinycastStatus.isConnected {
-                emptyMessage = "No matching folders.\nPair with Tinycast (tinycast.dev) in Preferences → Sources for instant full-disk folder search."
+                emptyMessage = "No matching files or folders.\nPair with Tinycast (tinycast.dev) in Preferences → Sources for instant full-disk search."
             } else {
-                emptyMessage = "No matching folders for \"\(query)\""
+                emptyMessage = "No matching files or folders for \"\(query)\""
             }
         }
 
         resultsView.update(
             sections: sections,
             emptyMessage: emptyMessage,
-            pinnableCurrentFolder: pinnableCurrentFolder
+            pinnableCurrentFolder: pinnableCurrentFolder,
+            isSaveDialog: isSaveDialog
         )
         if isExpanded, let dialog = activeDialog {
             relayoutForCurrentDialog(dialog)
@@ -416,9 +462,15 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
                 return event
             }
 
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            // Mask only active command modifiers so Caps Lock never disrupts shortcuts, and never swallow
+            // standard text editing keys (⌘A/C/V/X/Z, ⇧⌘Z, ⌘←/→, ⌥←/→, ⌘⌫, ⌥⌫).
+            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
+            if flags == .option && (event.keyCode == 36 || event.keyCode == 76) {
+                self.compactBarDidRequestJumpToEnclosingFolder()
+                return nil
+            }
             if flags == .command, let digit = Int(chars), (1...9).contains(digit) {
                 self.compactBarDidRequestQuickJump(slotIndex: digit - 1)
                 return nil
@@ -576,24 +628,57 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         guard let dialog = activeDialog else { return }
         if let selected = resultsView.selectedItem {
             guard selected.exists else {
-                compactBar.showTransientStatus("Folder does not exist", isWarning: true)
+                compactBar.showTransientStatus("Item does not exist", isWarning: true)
                 return
             }
             collapseAndReturnFocusToDialog()
-            onJumpRequested?(selected.path, dialog)
+            onJumpRequested?(selected, dialog, false)
             return
         }
-        if let direct = PathUtilities.resolveDirectPath(currentQuery), direct.existsAsDirectory {
+        if let direct = PathUtilities.resolveDirectPath(currentQuery),
+           direct.existsAsDirectory || direct.existsAsFile {
+            let directItem = DirectoryItem(
+                path: direct.path,
+                isDirectory: direct.existsAsDirectory,
+                source: .directPath,
+                exists: true
+            )
             collapseAndReturnFocusToDialog()
-            onJumpRequested?(direct.path, dialog)
+            onJumpRequested?(directItem, dialog, false)
         } else if !currentQuery.isEmpty {
-            compactBar.showTransientStatus("No matching folder", isWarning: true)
+            compactBar.showTransientStatus("No matching file or folder", isWarning: true)
+        }
+    }
+
+    func compactBarDidRequestJumpToEnclosingFolder() {
+        guard let dialog = activeDialog else { return }
+        if let selected = resultsView.selectedItem {
+            guard selected.exists else {
+                compactBar.showTransientStatus("Item does not exist", isWarning: true)
+                return
+            }
+            collapseAndReturnFocusToDialog()
+            onJumpRequested?(selected, dialog, true)
+            return
+        }
+        if let direct = PathUtilities.resolveDirectPath(currentQuery),
+           direct.existsAsDirectory || direct.existsAsFile {
+            let directItem = DirectoryItem(
+                path: direct.path,
+                isDirectory: direct.existsAsDirectory,
+                source: .directPath,
+                exists: true
+            )
+            collapseAndReturnFocusToDialog()
+            onJumpRequested?(directItem, dialog, true)
         }
     }
 
     func compactBarDidRequestTabComplete() {
         guard let selected = resultsView.selectedItem else { return }
-        let abbreviated = PathUtilities.abbreviateHome(selected.path) + "/"
+        let targetDir = selected.isDirectory ? selected.path : selected.enclosingDirectoryPath
+        let rawAbbrev = PathUtilities.abbreviateHome(targetDir)
+        let abbreviated = rawAbbrev == "/" ? "/" : rawAbbrev + "/"
         compactBar.setQueryText(abbreviated, notifyDelegate: true)
         if let editor = compactBar.searchField.currentEditor() {
             editor.selectedRange = NSRange(location: abbreviated.utf16.count, length: 0)
@@ -619,12 +704,13 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         }
         guard let item = resultsView.item(forQuickSlot: slotIndex), item.exists else { return }
         collapseAndReturnFocusToDialog()
-        onJumpRequested?(item.path, dialog)
+        onJumpRequested?(item, dialog, false)
     }
 
     func compactBarDidRequestTogglePinSelected() {
         if let selected = resultsView.selectedItem {
-            resultsViewDidTogglePin(path: selected.path)
+            // Favorites always store folders: pressing ⌘D on a file pins its enclosing folder cleanly.
+            resultsViewDidTogglePin(path: selected.enclosingDirectoryPath)
         } else if let cur = activeDialog?.currentDirectoryPath {
             resultsViewDidTogglePin(path: cur)
         }
@@ -632,8 +718,9 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
 
     func compactBarDidClickFinderChip(path: String) {
         guard let dialog = activeDialog else { return }
+        let folderItem = DirectoryItem(path: path, isDirectory: true, source: .finder)
         collapseAndReturnFocusToDialog()
-        onJumpRequested?(path, dialog)
+        onJumpRequested?(folderItem, dialog, false)
     }
 
     func compactBarDidToggleHistoryFilter() {
@@ -661,11 +748,21 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
     func resultsViewDidSelectItem(_ item: DirectoryItem) {
         guard let dialog = activeDialog else { return }
         guard item.exists else {
-            compactBar.showTransientStatus("Folder does not exist", isWarning: true)
+            compactBar.showTransientStatus("Item does not exist", isWarning: true)
             return
         }
         collapseAndReturnFocusToDialog()
-        onJumpRequested?(item.path, dialog)
+        onJumpRequested?(item, dialog, false)
+    }
+
+    func resultsViewDidRequestEnclosingFolder(for item: DirectoryItem) {
+        guard let dialog = activeDialog else { return }
+        guard item.exists else {
+            compactBar.showTransientStatus("Item does not exist", isWarning: true)
+            return
+        }
+        collapseAndReturnFocusToDialog()
+        onJumpRequested?(item, dialog, true)
     }
 
     func resultsViewDidTogglePin(path: String) {

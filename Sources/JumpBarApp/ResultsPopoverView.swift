@@ -1,12 +1,33 @@
 import AppKit
 import JumpBarCore
+import UniformTypeIdentifiers
 
 /// Delegate protocol for user actions inside the expandable results list.
 @MainActor
 protocol ResultsPopoverViewDelegate: AnyObject {
     func resultsViewDidSelectItem(_ item: DirectoryItem)
+    func resultsViewDidRequestEnclosingFolder(for item: DirectoryItem)
     func resultsViewDidTogglePin(path: String)
     func resultsViewDidRequestPinCurrentFolder()
+}
+
+/// Fast, zero-disk-stat in-memory cache of native macOS file-type icons keyed by lowercased extension.
+@MainActor
+private final class FileIconCache {
+    static let shared = FileIconCache()
+
+    private var cache: [String: NSImage] = [:]
+
+    func icon(forExtension rawExtension: String) -> NSImage {
+        let key = rawExtension.lowercased()
+        if let cached = cache[key] {
+            return cached
+        }
+        let utType: UTType = key.isEmpty ? .data : (UTType(filenameExtension: key) ?? .data)
+        let image = NSWorkspace.shared.icon(for: utType)
+        cache[key] = image
+        return image
+    }
 }
 
 /// Flattened row representation for `NSTableView`.
@@ -53,6 +74,7 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
     private var selectableIndices: [Int] = []
     private var selectedRowIndex: Int = -1
     private var hoveredRowIndex: Int = -1
+    private var isSaveDialog: Bool = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -206,7 +228,8 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
     func update(
         sections: [DirectorySection],
         emptyMessage: String,
-        pinnableCurrentFolder: String?
+        pinnableCurrentFolder: String?,
+        isSaveDialog: Bool = false
     ) {
         var nextRows: [ResultRowEntry] = []
         var nextSelectable: [Int] = []
@@ -230,6 +253,7 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
         self.selectableIndices = nextSelectable
         self.selectedRowIndex = nextSelectable.first ?? -1
         self.hoveredRowIndex = -1
+        self.isSaveDialog = isSaveDialog
 
         if let folder = pinnableCurrentFolder, !folder.isEmpty {
             let folderName = PathUtilities.folderName(for: folder)
@@ -244,6 +268,7 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
 
         emptyLabel.stringValue = emptyMessage
         emptyLabel.isHidden = !nextSelectable.isEmpty
+        updateFooterLegend()
 
         tableView.reloadData()
         if selectedRowIndex >= 0 {
@@ -320,7 +345,20 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
         if prevRow >= 0 { toRefresh.insert(prevRow) }
         toRefresh.insert(selectedRowIndex)
         refreshRowVisuals(indices: toRefresh)
+        updateFooterLegend()
         tableView.scrollRowToVisible(selectedRowIndex)
+    }
+
+    private func updateFooterLegend() {
+        if let selected = selectedItem, !selected.isDirectory {
+            if isSaveDialog {
+                footerLabel.stringValue = "Click or ↵ Open enclosing folder   ·   ⌘D Pin folder   ·   Esc Close"
+            } else {
+                footerLabel.stringValue = "Click or ↵ Select file   ·   ⌥↵ Enclosing folder   ·   Esc Close"
+            }
+        } else {
+            footerLabel.stringValue = "Click or ↵ Jump   ·   ★ Pin   ·   Esc Close"
+        }
     }
 
     private func refreshRowVisuals(indices: IndexSet) {
@@ -381,10 +419,14 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
                 item: item,
                 quickSlot: quickSlot,
                 isSelected: row == selectedRowIndex,
-                isHovered: row == hoveredRowIndex
+                isHovered: row == hoveredRowIndex,
+                isSaveDialog: isSaveDialog
             )
             view.onPinToggled = { [weak self] path in
                 self?.delegate?.resultsViewDidTogglePin(path: path)
+            }
+            view.onEnclosingFolderRequested = { [weak self] targetItem in
+                self?.delegate?.resultsViewDidRequestEnclosingFolder(for: targetItem)
             }
             view.onHoverChanged = { [weak self] hovering in
                 guard let self else { return }
@@ -432,13 +474,16 @@ private final class SectionHeaderCellView: NSView {
     }
 }
 
-/// 44pt two-line directory row:
-/// - Line 1: 13pt medium folder name with crisp fuzzy-match highlights
+/// 44pt two-line file or folder row:
+/// - Folders: tinted SF Symbol well + hover/pinned star button
+/// - Files: crisp cached native macOS file-type icon + hover enclosing-folder button (`⌥↵`)
+/// - Line 1: 13pt medium name with crisp fuzzy-match highlights
 /// - Line 2: 11pt muted middle-truncated parent path (`~/…`)
-/// - Fixed-width right-aligned metadata (badge, tabular `⌘1`–`⌘9`, zero-jitter hover star slot)
+/// - Fixed-width right-aligned metadata (badge, tabular `⌘1`–`⌘9`, zero-jitter 22×22pt action slot)
 @MainActor
 private final class DirectoryRowCellView: NSView {
     var onPinToggled: ((String) -> Void)?
+    var onEnclosingFolderRequested: ((DirectoryItem) -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
 
     private let pillView = NSView()
@@ -449,13 +494,17 @@ private final class DirectoryRowCellView: NSView {
     private let badgeContainer = NSView()
     private let badgeLabel = NSTextField(labelWithString: "")
     private let shortcutLabel = NSTextField(labelWithString: "")
-    private let pinButton = NSButton(title: "", target: nil, action: nil)
+    private let actionButton = NSButton(title: "", target: nil, action: nil)
+
+    private var iconWidthConstraint: NSLayoutConstraint!
+    private var iconHeightConstraint: NSLayoutConstraint!
 
     private var currentItem: DirectoryItem?
     private var currentPath: String = ""
     private var isFavorite: Bool = false
     private var isSelectedState: Bool = false
     private var isHoveredState: Bool = false
+    private var isSaveDialogState: Bool = false
     private var trackingArea: NSTrackingArea?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
@@ -517,14 +566,15 @@ private final class DirectoryRowCellView: NSView {
         shortcutLabel.translatesAutoresizingMaskIntoConstraints = false
         shortcutLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        // Reserved 22×22pt star button slot: toggling alpha instead of hiding prevents horizontal jitter!
-        pinButton.isBordered = false
-        pinButton.target = self
-        pinButton.action = #selector(handlePinClicked)
-        pinButton.toolTip = "Pin or unpin favorite (⌘D)"
-        pinButton.translatesAutoresizingMaskIntoConstraints = false
+        // Reserved 22×22pt action slot (★ Pin for folders, folder button for files):
+        // toggling alpha instead of hiding prevents horizontal layout jitter.
+        actionButton.isBordered = false
+        actionButton.target = self
+        actionButton.action = #selector(handleActionClicked)
+        actionButton.toolTip = "Pin or unpin favorite (⌘D)"
+        actionButton.translatesAutoresizingMaskIntoConstraints = false
 
-        let rightStack = NSStackView(views: [badgeContainer, shortcutLabel, pinButton])
+        let rightStack = NSStackView(views: [badgeContainer, shortcutLabel, actionButton])
         rightStack.orientation = .horizontal
         rightStack.alignment = .centerY
         rightStack.spacing = 7
@@ -535,6 +585,9 @@ private final class DirectoryRowCellView: NSView {
         pillView.addSubview(textStack)
         pillView.addSubview(rightStack)
         addSubview(pillView)
+
+        iconWidthConstraint = iconView.widthAnchor.constraint(equalToConstant: 16)
+        iconHeightConstraint = iconView.heightAnchor.constraint(equalToConstant: 16)
 
         NSLayoutConstraint.activate([
             pillView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
@@ -549,6 +602,8 @@ private final class DirectoryRowCellView: NSView {
 
             iconView.centerXAnchor.constraint(equalTo: iconWell.centerXAnchor),
             iconView.centerYAnchor.constraint(equalTo: iconWell.centerYAnchor),
+            iconWidthConstraint,
+            iconHeightConstraint,
 
             textStack.leadingAnchor.constraint(equalTo: iconWell.trailingAnchor, constant: 9),
             textStack.centerYAnchor.constraint(equalTo: pillView.centerYAnchor),
@@ -564,8 +619,8 @@ private final class DirectoryRowCellView: NSView {
 
             shortcutLabel.widthAnchor.constraint(equalToConstant: 24),
 
-            pinButton.widthAnchor.constraint(equalToConstant: 22),
-            pinButton.heightAnchor.constraint(equalToConstant: 22)
+            actionButton.widthAnchor.constraint(equalToConstant: 22),
+            actionButton.heightAnchor.constraint(equalToConstant: 22)
         ])
     }
 
@@ -595,12 +650,19 @@ private final class DirectoryRowCellView: NSView {
         updateHighlightAppearance()
     }
 
-    func configure(item: DirectoryItem, quickSlot: Int?, isSelected: Bool, isHovered: Bool) {
+    func configure(
+        item: DirectoryItem,
+        quickSlot: Int?,
+        isSelected: Bool,
+        isHovered: Bool,
+        isSaveDialog: Bool
+    ) {
         currentItem = item
         currentPath = item.path
         isFavorite = item.isFavorite
         isSelectedState = isSelected
         isHoveredState = isHovered
+        isSaveDialogState = isSaveDialog
         toolTip = item.path
 
         // Fixed-column tabular ⌘1..⌘9 hint
@@ -643,20 +705,39 @@ private final class DirectoryRowCellView: NSView {
 
         if let item = currentItem {
             let accent = highContrastAccentColor(isDark: isDark, onSelectedRow: isSelectedState)
-            let iconTint: NSColor
+
             if !item.exists {
+                iconWidthConstraint.constant = 16
+                iconHeightConstraint.constant = 16
+                iconView.imageScaling = .scaleProportionallyDown
+                iconView.symbolConfiguration = .init(pointSize: 13.5, weight: .medium)
                 iconView.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Missing")
-                iconTint = .systemOrange
+                iconView.contentTintColor = .systemOrange
+                iconWell.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isDark ? 0.16 : 0.10).cgColor
+            } else if !item.isDirectory {
+                // Native macOS file-type icon rendered crisp and unboxed.
+                iconWidthConstraint.constant = 23
+                iconHeightConstraint.constant = 23
+                iconView.imageScaling = .scaleProportionallyUpOrDown
+                iconView.symbolConfiguration = nil
+                iconView.contentTintColor = nil
+                iconView.image = FileIconCache.shared.icon(forExtension: item.fileExtension)
+                iconWell.layer?.backgroundColor = NSColor.clear.cgColor
             } else {
+                iconWidthConstraint.constant = 16
+                iconHeightConstraint.constant = 16
+                iconView.imageScaling = .scaleProportionallyDown
+                iconView.symbolConfiguration = .init(pointSize: 13.5, weight: .medium)
                 iconView.image = NSImage(systemSymbolName: item.source.symbolName, accessibilityDescription: item.source.displayBadge)
+                let iconTint: NSColor
                 switch item.source {
                 case .finder, .directPath: iconTint = accent
                 case .favorite: iconTint = .systemOrange
                 default: iconTint = isDark && isSelectedState ? NSColor.white.withAlphaComponent(0.85) : .secondaryLabelColor
                 }
+                iconView.contentTintColor = iconTint
+                iconWell.layer?.backgroundColor = iconTint.withAlphaComponent(isDark ? 0.16 : 0.10).cgColor
             }
-            iconView.contentTintColor = iconTint
-            iconWell.layer?.backgroundColor = iconTint.withAlphaComponent(isDark ? 0.16 : 0.10).cgColor
 
             // Two-line content with adaptive high-contrast fuzzy-match highlights
             nameLabel.attributedStringValue = buildHighlightedText(
@@ -677,13 +758,23 @@ private final class DirectoryRowCellView: NSView {
                 matchColor: accent
             )
 
-            // Restrained semantic source badge with verified Dark Mode contrast
+            // Restrained semantic badge with verified Light & Dark contrast
             if !item.exists {
                 badgeLabel.stringValue = "Not found"
                 badgeLabel.textColor = .systemOrange
                 badgeContainer.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isDark ? 0.22 : 0.14).cgColor
                 badgeContainer.isHidden = false
-            } else if item.source == .finder || item.source == .zoxide || item.source == .recentApp || item.source == .directPath {
+            } else if !item.isDirectory && isSaveDialogState {
+                badgeLabel.stringValue = "Folder"
+                badgeLabel.textColor = isDark && isSelectedState ? NSColor.white.withAlphaComponent(0.90) : .secondaryLabelColor
+                badgeContainer.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(isSelectedState ? 0.16 : 0.10) : NSColor.black.withAlphaComponent(0.06)).cgColor
+                badgeContainer.isHidden = false
+            } else if !item.isDirectory && item.source == .directPath {
+                badgeLabel.stringValue = "File"
+                badgeLabel.textColor = accent
+                badgeContainer.layer?.backgroundColor = accent.withAlphaComponent(isDark ? 0.20 : 0.11).cgColor
+                badgeContainer.isHidden = false
+            } else if item.isDirectory && (item.source == .finder || item.source == .zoxide || item.source == .recentApp || item.source == .directPath) {
                 badgeLabel.stringValue = item.source.displayBadge
                 if item.source == .finder || item.source == .directPath {
                     badgeLabel.textColor = accent
@@ -696,21 +787,38 @@ private final class DirectoryRowCellView: NSView {
             } else {
                 badgeContainer.isHidden = true
             }
+
+            // Fixed 22×22pt action button slot: ★ Pin on folders, Enclosing Folder button on files
+            if item.isDirectory {
+                let showPin = isFavorite || isSelectedState || isHoveredState
+                actionButton.alphaValue = showPin ? 1.0 : 0.0
+                actionButton.isEnabled = showPin
+                actionButton.toolTip = isFavorite ? "Unpin favorite (⌘D)" : "Pin favorite (⌘D)"
+                actionButton.image = NSImage(
+                    systemSymbolName: isFavorite ? "star.fill" : "star",
+                    accessibilityDescription: isFavorite ? "Unpin favorite" : "Pin favorite"
+                )
+                actionButton.symbolConfiguration = .init(pointSize: 12, weight: .medium)
+                actionButton.contentTintColor = isFavorite
+                    ? .systemOrange
+                    : ((isDark && isSelectedState) ? NSColor.white.withAlphaComponent(0.75) : .tertiaryLabelColor)
+            } else {
+                let showFolderAction = item.exists && (isSelectedState || isHoveredState)
+                actionButton.alphaValue = showFolderAction ? 1.0 : 0.0
+                actionButton.isEnabled = showFolderAction
+                actionButton.toolTip = "Jump to enclosing folder (⌥↵)"
+                actionButton.image = NSImage(
+                    systemSymbolName: "folder",
+                    accessibilityDescription: "Jump to enclosing folder"
+                )
+                actionButton.symbolConfiguration = .init(pointSize: 12, weight: .medium)
+                actionButton.contentTintColor = isHoveredState
+                    ? accent
+                    : ((isDark && isSelectedState) ? NSColor.white.withAlphaComponent(0.82) : .secondaryLabelColor)
+            }
         }
 
         shortcutLabel.textColor = (isDark && isSelectedState) ? NSColor.white.withAlphaComponent(0.72) : .tertiaryLabelColor
-
-        // Fixed slot alpha toggle guarantees zero horizontal layout shift on hover or pin
-        let showPin = isFavorite || isSelectedState || isHoveredState
-        pinButton.alphaValue = showPin ? 1.0 : 0.0
-        pinButton.isEnabled = showPin
-        pinButton.image = NSImage(
-            systemSymbolName: isFavorite ? "star.fill" : "star",
-            accessibilityDescription: isFavorite ? "Unpin favorite" : "Pin favorite"
-        )
-        pinButton.contentTintColor = isFavorite
-            ? .systemOrange
-            : ((isDark && isSelectedState) ? NSColor.white.withAlphaComponent(0.72) : .tertiaryLabelColor)
     }
 
     private func buildHighlightedText(
@@ -747,7 +855,12 @@ private final class DirectoryRowCellView: NSView {
         return attr
     }
 
-    @objc private func handlePinClicked() {
-        onPinToggled?(currentPath)
+    @objc private func handleActionClicked() {
+        guard let item = currentItem else { return }
+        if item.isDirectory {
+            onPinToggled?(currentPath)
+        } else {
+            onEnclosingFolderRequested?(item)
+        }
     }
 }

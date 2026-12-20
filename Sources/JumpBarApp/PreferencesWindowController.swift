@@ -298,7 +298,7 @@ private struct SourcesTab: View {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Label("Tinycast Folder Index", systemImage: "externaldrive.badge.checkmark")
+                            Label("Tinycast File & Folder Index", systemImage: "externaldrive.badge.checkmark")
                                 .font(.system(size: 13, weight: .semibold))
                             Spacer()
                             StatusPill(
@@ -307,11 +307,11 @@ private struct SourcesTab: View {
                             )
                         }
 
-                        Text("JumpBar is built as a Tinycast companion and reads Tinycast's local FileIndex/index.bin directly (read-only, directories only) with zero duplicate background indexing.")
+                        Text("JumpBar is built as a Tinycast companion and reads Tinycast's local FileIndex/index.bin directly (read-only, files & folders) with zero duplicate background indexing.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
 
-                        Toggle("Enable Tinycast folder search", isOn: $model.enableTinycastIndex)
+                        Toggle("Enable Tinycast file & folder search", isOn: $model.enableTinycastIndex)
                             .onChange(of: model.enableTinycastIndex) { _, _ in model.persistTinycastSettings() }
 
                         HStack(spacing: 8) {
@@ -335,7 +335,7 @@ private struct SourcesTab: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "info.circle")
                                     .foregroundStyle(.secondary)
-                                Text("Install Tinycast to enable instant full-disk folder search, or use Finder windows, Favorites, History, zoxide, and direct ~/ or / paths.")
+                                Text("Install Tinycast to enable instant full-disk file and folder search, or use Finder windows, Favorites, History, zoxide, and direct ~/ or / paths.")
                                     .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
                                 Spacer()

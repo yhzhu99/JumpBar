@@ -110,7 +110,7 @@ private struct OnboardingView: View {
                     title: "Accessibility",
                     badgeText: model.accessibilityGranted ? "Ready" : "Required",
                     badgeTone: model.accessibilityGranted ? .green : .orange,
-                    description: "Lets JumpBar dock beneath Open and Save dialogs and switch folders without touching your clipboard.",
+                    description: "Lets JumpBar dock beneath Open and Save dialogs and jump to files or folders without touching your clipboard.",
                     actionTitle: model.accessibilityGranted ? nil : "Open System Settings",
                     action: model.requestAccessibility
                 )
@@ -120,14 +120,14 @@ private struct OnboardingView: View {
                     title: "Finder Automation",
                     badgeText: model.finderStatus == .granted ? "Ready" : (model.finderStatus == .denied ? "Denied" : "Recommended"),
                     badgeTone: model.finderStatus == .granted ? .green : .orange,
-                    description: "Reads open Finder windows for one-click Quick Switch chips and ⌃G instant jump.",
+                    description: "Reads open Finder windows for one-click Quick Switch chips and background Finder clicks.",
                     actionTitle: model.finderStatus == .granted ? nil : (model.finderStatus == .denied ? "Open Settings" : "Grant Access"),
                     action: model.requestFinderAutomation
                 )
 
                 PermissionRow(
                     icon: "externaldrive.badge.checkmark",
-                    title: "Tinycast Folder Index",
+                    title: "Tinycast File & Folder Index",
                     badgeText: model.tinycastStatus.isConnected ? "Connected" : "Companion",
                     badgeTone: model.tinycastStatus.isConnected ? .green : .secondary,
                     description: tinycastDescription,
@@ -156,12 +156,12 @@ private struct OnboardingView: View {
 
     private var tinycastDescription: String {
         switch model.tinycastStatus {
-        case .connected(let count, _, _):
-            return "Reusing Tinycast's local folder index (\(count.formatted()) folders) with zero duplicate background indexing."
+        case .connected(let dirs, let files, _, _):
+            return "Reusing Tinycast's local index (\(dirs.formatted()) folders, \(files.formatted()) files) with zero duplicate background indexing."
         case .notFound:
             return "JumpBar pairs with Tinycast (tinycast.dev) to reuse its local FileIndex/index.bin with zero duplicate background indexing."
         case .disabled:
-            return "Tinycast folder search is currently turned off in Preferences → Sources."
+            return "Tinycast file & folder search is currently turned off in Preferences → Sources."
         case .incompatible(let reason, _):
             return "Found Tinycast index file, but could not read it (\(reason))."
         }

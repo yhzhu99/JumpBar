@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        installMainMenu()
 
         wireCallbacks()
         preloadSourcesInBackground()
@@ -90,6 +91,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         accessibilityMonitor.stop()
         panelController.shutdown()
         configStore.flushPendingWrites()
+    }
+
+    // MARK: - Main Menu (Standard Edit & Window Shortcuts for LSUIElement App)
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        // Application menu
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(
+            withTitle: "Quit JumpBar",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        // Edit menu (enables ⌘Z / ⇧⌘Z / ⌘X / ⌘C / ⌘V / ⌘A in Preferences and standard text fields)
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Delete", action: #selector(NSText.delete(_:)), keyEquivalent: "")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        // Window menu (⌘W closes Preferences / Onboarding windows)
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     // MARK: - Wiring
@@ -128,8 +170,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleHotkey(action)
         }
 
-        panelController.onJumpRequested = { [weak self] path, dialog in
-            self?.performJump(to: path, in: dialog)
+        panelController.onJumpRequested = { [weak self] item, dialog, forceEnclosingFolder in
+            self?.performJump(to: item, in: dialog, forceEnclosingFolder: forceEnclosingFolder)
         }
 
         panelController.onFavoriteToggled = { [weak self] path in
@@ -321,20 +363,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Zero-Clipboard Path Jump Execution
 
-    private func performJump(to path: String, in dialog: ActiveDialogSnapshot) {
-        let folderName = PathUtilities.folderName(for: path)
+    private func performJump(to folderPath: String, in dialog: ActiveDialogSnapshot) {
+        let item = DirectoryItem(path: folderPath, isDirectory: true, source: .finder)
+        performJump(to: item, in: dialog, forceEnclosingFolder: false)
+    }
+
+    private func performJump(
+        to item: DirectoryItem,
+        in dialog: ActiveDialogSnapshot,
+        forceEnclosingFolder: Bool
+    ) {
+        let target = DialogHeuristics.resolveJumpTarget(
+            for: item,
+            in: dialog.dialogKind,
+            forceEnclosingFolder: forceEnclosingFolder
+        )
 
         Task { [weak self] in
             guard let self else { return }
-            let result = await self.pathInjector.inject(path: path, hostPID: dialog.hostPID)
+            let result = await self.pathInjector.inject(
+                path: target.injectionPath,
+                hostPID: dialog.hostPID,
+                requireDirectory: !target.isFileSelection
+            )
             switch result {
-            case .success(let resolvedPath):
-                self.configStore.recordJump(path: resolvedPath, appBundleIdentifier: dialog.hostBundleIdentifier)
-                self.accessibilityMonitor.recordKnownDialogPath(resolvedPath, for: dialog.hostPID)
-                self.panelController.showStatusToast("Jumped to \(folderName)")
+            case .success:
+                // Always record the enclosing folder in Jump History so Recent stays clean and folder-oriented.
+                self.configStore.recordJump(
+                    path: target.historyDirectoryPath,
+                    appBundleIdentifier: dialog.hostBundleIdentifier
+                )
+                self.accessibilityMonitor.recordKnownDialogPath(
+                    target.historyDirectoryPath,
+                    for: dialog.hostPID
+                )
+                self.panelController.showStatusToast(target.toastMessage)
 
-            case .directoryUnavailable:
-                self.panelController.showStatusToast("Folder unavailable", isWarning: true)
+            case .pathUnavailable:
+                self.panelController.showStatusToast(
+                    target.isFileSelection ? "File unavailable" : "Folder unavailable",
+                    isWarning: true
+                )
 
             case .accessibilityNotTrusted:
                 self.panelController.showStatusToast("Enable Accessibility", isWarning: true)
@@ -344,7 +413,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.panelController.showStatusToast("Dialog did not respond to ⇧⌘G", isWarning: true)
 
             case .failedToSetPath, .confirmTimedOut:
-                self.panelController.showStatusToast("Could not switch folder", isWarning: true)
+                self.panelController.showStatusToast(
+                    target.isFileSelection ? "Could not select file" : "Could not switch folder",
+                    isWarning: true
+                )
             }
         }
     }

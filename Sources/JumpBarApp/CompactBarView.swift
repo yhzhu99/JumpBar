@@ -8,6 +8,7 @@ protocol CompactBarViewDelegate: AnyObject {
     func compactBarDidFocusSearch()
     func compactBarDidRequestMoveSelection(delta: Int)
     func compactBarDidRequestConfirm()
+    func compactBarDidRequestJumpToEnclosingFolder()
     func compactBarDidRequestTabComplete()
     func compactBarDidRequestEscape()
     func compactBarDidRequestQuickJump(slotIndex: Int)
@@ -242,7 +243,7 @@ private final class BarIconButton: NSControl {
 }
 
 /// Docked 42pt single-row Listary-style companion bar with zero shortcut clutter:
-/// clean "Search folders…" input on the left, 1-click Finder pills + History + Favorites + Actions on the right.
+/// clean "Search files & folders…" input on the left, 1-click Finder pills + History + Favorites + Actions on the right.
 @MainActor
 final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
     weak var delegate: CompactBarViewDelegate?
@@ -292,7 +293,7 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         brandBadge.layer?.cornerCurve = .continuous
         brandBadge.translatesAutoresizingMaskIntoConstraints = false
 
-        brandIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search folders")
+        brandIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search files and folders")
         brandIcon.symbolConfiguration = .init(pointSize: 12, weight: .semibold)
         brandIcon.translatesAutoresizingMaskIntoConstraints = false
         brandBadge.addSubview(brandIcon)
@@ -305,7 +306,7 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         searchField.font = .systemFont(ofSize: 13.5, weight: .regular)
         searchField.textColor = .labelColor
         searchField.placeholderAttributedString = NSAttributedString(
-            string: "Search folders…",
+            string: "Search files & folders…",
             attributes: [
                 .foregroundColor: NSColor.tertiaryLabelColor,
                 .font: NSFont.systemFont(ofSize: 13.5, weight: .regular)
@@ -572,9 +573,13 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
     }
 
     private func handleCommandEvent(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
+        if flags == .option && (event.keyCode == 36 || event.keyCode == 76) {
+            delegate?.compactBarDidRequestJumpToEnclosingFolder()
+            return true
+        }
         if flags == .command, let digit = Int(chars), (1...9).contains(digit) {
             delegate?.compactBarDidRequestQuickJump(slotIndex: digit - 1)
             return true
@@ -596,6 +601,12 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
 
     // MARK: - NSTextFieldDelegate
 
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        if let textView = obj.userInfo?["NSFieldEditor"] as? NSTextView {
+            textView.allowsUndo = true
+        }
+    }
+
     func controlTextDidChange(_ obj: Notification) {
         updateRightControlsVisibility()
         delegate?.compactBarDidChangeQuery(searchField.stringValue)
@@ -613,8 +624,14 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         case #selector(NSResponder.moveUp(_:)):
             delegate?.compactBarDidRequestMoveSelection(delta: -1)
             return true
-        case #selector(NSResponder.insertNewline(_:)):
-            delegate?.compactBarDidRequestConfirm()
+        case #selector(NSResponder.insertNewline(_:)),
+             #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            if let flags = NSApp.currentEvent?.modifierFlags.intersection(.deviceIndependentFlagsMask),
+               flags.contains(.option) {
+                delegate?.compactBarDidRequestJumpToEnclosingFolder()
+            } else {
+                delegate?.compactBarDidRequestConfirm()
+            }
             return true
         case #selector(NSResponder.cancelOperation(_:)):
             delegate?.compactBarDidRequestEscape()

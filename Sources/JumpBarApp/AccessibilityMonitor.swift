@@ -664,6 +664,14 @@ final class AccessibilityMonitor {
         var childRoles = Set<String>()
         var childTitles = Set<String>()
         var whereTitle: String?
+        var okButtonTitle = ""
+
+        if let defaultBtnRef = axAttribute(element, kAXDefaultButtonAttribute) {
+            let defaultBtn = defaultBtnRef as! AXUIElement
+            if let title = axString(defaultBtn, kAXTitleAttribute), !title.isEmpty {
+                okButtonTitle = title
+            }
+        }
 
         collectShallowSummary(
             element,
@@ -672,7 +680,8 @@ final class AccessibilityMonitor {
             ids: &childIDs,
             roles: &childRoles,
             titles: &childTitles,
-            wherePopupTitle: &whereTitle
+            wherePopupTitle: &whereTitle,
+            okButtonTitle: &okButtonTitle
         )
 
         let candidate = AXDialogCandidate(
@@ -681,6 +690,7 @@ final class AccessibilityMonitor {
             identifier: identifier,
             title: title,
             description: desc,
+            okButtonTitle: okButtonTitle,
             childIdentifiers: childIDs,
             childRoles: childRoles,
             childTitles: childTitles,
@@ -718,7 +728,8 @@ final class AccessibilityMonitor {
         ids: inout Set<String>,
         roles: inout Set<String>,
         titles: inout Set<String>,
-        wherePopupTitle: inout String?
+        wherePopupTitle: inout String?,
+        okButtonTitle: inout String
     ) {
         guard depth < maxDepth,
               let children = axAttribute(element, kAXChildrenAttribute) as? [AXUIElement] else { return }
@@ -734,6 +745,9 @@ final class AccessibilityMonitor {
             if id == "where popup" || (role == kAXPopUpButtonRole && title == "Where:") {
                 wherePopupTitle = axString(child, kAXValueAttribute)
             }
+            if id == "OKButton", !title.isEmpty {
+                okButtonTitle = title
+            }
 
             if depth + 1 < maxDepth && (role == kAXSplitGroupRole || role == kAXGroupRole || role == kAXScrollAreaRole) {
                 collectShallowSummary(
@@ -743,7 +757,8 @@ final class AccessibilityMonitor {
                     ids: &ids,
                     roles: &roles,
                     titles: &titles,
-                    wherePopupTitle: &wherePopupTitle
+                    wherePopupTitle: &wherePopupTitle,
+                    okButtonTitle: &okButtonTitle
                 )
             }
         }
