@@ -129,7 +129,7 @@ public struct DirectorySection: Identifiable, Hashable, Sendable {
     }
 }
 
-/// Pre-normalized folder entry loaded from Tinycast's `FileIndex/index.bin` for sub-5ms search.
+/// Pre-normalized folder entry loaded from Tinycast's `FileIndex/index.bin` for fast in-memory search.
 public struct IndexedDirectory: Hashable, Sendable {
     public let path: String
     public let canonicalPath: String
@@ -138,7 +138,52 @@ public struct IndexedDirectory: Hashable, Sendable {
     public let displayParentPath: String
     public let lowercaseName: String
     public let lowercaseDisplayPath: String
+    public let lowercaseDisplayPathUTF8: [UInt8]
     public let modifiedAt: TimeInterval
+
+    /// Fast pure-Swift initializer for already-normalized paths from Tinycast `index.bin`
+    /// (avoids 30,000+ Objective-C `NSString.standardizingPath` calls during parsing).
+    public init(
+        preNormalizedPath: String,
+        canonicalPath: String,
+        name: String,
+        normalizedHome: String,
+        modifiedAt: TimeInterval = 0
+    ) {
+        self.path = preNormalizedPath
+        self.canonicalPath = canonicalPath
+        self.name = name
+
+        let abbreviated: String
+        if preNormalizedPath == normalizedHome {
+            abbreviated = "~"
+        } else if !normalizedHome.isEmpty && preNormalizedPath.hasPrefix(normalizedHome) {
+            let idx = preNormalizedPath.index(preNormalizedPath.startIndex, offsetBy: normalizedHome.count)
+            if idx < preNormalizedPath.endIndex && preNormalizedPath[idx] == "/" {
+                abbreviated = "~" + preNormalizedPath[idx...]
+            } else {
+                abbreviated = preNormalizedPath
+            }
+        } else {
+            abbreviated = preNormalizedPath
+        }
+
+        self.displayPath = abbreviated
+        if abbreviated == "/" || abbreviated == "~" {
+            self.displayParentPath = abbreviated
+        } else if let lastSlash = abbreviated.lastIndex(of: "/") {
+            self.displayParentPath = (lastSlash == abbreviated.startIndex) ? "/" : String(abbreviated[..<lastSlash])
+        } else {
+            self.displayParentPath = "/"
+        }
+
+        let lowerName = name.lowercased()
+        let lowerPath = abbreviated.lowercased()
+        self.lowercaseName = lowerName
+        self.lowercaseDisplayPath = lowerPath
+        self.lowercaseDisplayPathUTF8 = Array(lowerPath.utf8)
+        self.modifiedAt = modifiedAt
+    }
 
     public init(
         path: String,
@@ -154,8 +199,11 @@ public struct IndexedDirectory: Hashable, Sendable {
         let abbreviated = PathUtilities.abbreviateHome(normalized, homeDirectory: homeDirectory)
         self.displayPath = abbreviated
         self.displayParentPath = PathUtilities.abbreviatedParentPath(for: normalized, homeDirectory: homeDirectory)
-        self.lowercaseName = folderName.lowercased()
-        self.lowercaseDisplayPath = abbreviated.lowercased()
+        let lowerName = folderName.lowercased()
+        let lowerPath = abbreviated.lowercased()
+        self.lowercaseName = lowerName
+        self.lowercaseDisplayPath = lowerPath
+        self.lowercaseDisplayPathUTF8 = Array(lowerPath.utf8)
         self.modifiedAt = modifiedAt
     }
 }
@@ -279,7 +327,7 @@ public enum PrimaryHotkeyBehavior: String, Codable, CaseIterable, Sendable {
     public var title: String {
         switch self {
         case .smartFinderThenSearch:
-            return "Smart Switch (Finder first, press again to search)"
+            return "Smart Switch (Finder first, then search)"
         case .alwaysFocusSearch:
             return "Always focus JumpBar search"
         }

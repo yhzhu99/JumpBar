@@ -325,6 +325,22 @@ public enum DirectoryRanker {
             )
         }
 
+        // Normalize full home-prefix direct paths (`/Users/<user>/...` -> `~/...`) so fuzzy matching
+        // against abbreviated `displayPath` works identically for both `~/` and `/Users/<user>/`.
+        let matchQuery: String
+        if PathUtilities.isDirectPathQuery(query) {
+            let normHome = PathUtilities.normalizePath(context.homeDirectory, homeDirectory: context.homeDirectory)
+            let hadTrailingSlash = query.hasSuffix("/")
+            let abbreviated = PathUtilities.abbreviateHome(query, homeDirectory: normHome)
+            if hadTrailingSlash && !abbreviated.hasSuffix("/") {
+                matchQuery = abbreviated + "/"
+            } else {
+                matchQuery = abbreviated
+            }
+        } else {
+            matchQuery = query
+        }
+
         // 2. Build deduplicated priority pool (Finder + Favorites + History + zoxide)
         var priorityPool: [String: CandidateAggregate] = [:]
         priorityPool.reserveCapacity(
@@ -406,7 +422,7 @@ public enum DirectoryRanker {
         scored.reserveCapacity(context.maxSearchResults * 2)
 
         for (_, agg) in priorityPool {
-            guard let m = FuzzyMatcher.match(query: query, name: agg.name, displayPath: agg.displayPath) else {
+            guard let m = FuzzyMatcher.match(query: matchQuery, name: agg.name, displayPath: agg.displayPath) else {
                 continue
             }
             scored.append(
@@ -426,23 +442,63 @@ public enum DirectoryRanker {
             )
         }
 
-        // 3. Fast scan over Tinycast FileIndex directories (sub-5ms for 10,000+ folders!)
+        // 3. Ultra-fast scan over Tinycast FileIndex directories:
+        //    Phase A: byte-level subsequence pre-filter + fast score-only pass (zero highlight allocations).
+        //    Phase B: compute full character highlight indices ONLY for the top K winners!
         if context.filterMode == .all && !context.tinycastDirectories.isEmpty {
-            let tokens = query.lowercased().split(whereSeparator: { $0.isWhitespace }).map(Array.init)
+            let lowerQuery = matchQuery.lowercased()
+            let tokenStrings = lowerQuery.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let isPureASCIIQuery = lowerQuery.utf8.allSatisfy { $0 < 0x80 }
+            let asciiTokens: [[UInt8]] = isPureASCIIQuery ? tokenStrings.map { Array($0.utf8) } : []
+            let unicodeTokens: [[Character]] = isPureASCIIQuery ? [] : tokenStrings.map(Array.init)
+            let hasSlashToken = lowerQuery.contains("/")
             let nowEpoch = context.referenceDate.timeIntervalSince1970
 
-            for dir in context.tinycastDirectories {
-                if priorityPool[dir.canonicalPath] != nil || dir.canonicalPath == directPathCanonical {
+            let topLimit = max(context.maxSearchResults, 50)
+            let dirs = context.tinycastDirectories
+            // Bounded top-K buffer: avoids O(N log N) sorting & Unicode string compares across 7,000+ losers!
+            var topTinycast: [(idx: Int, score: Double, pathLen: Int)] = []
+            topTinycast.reserveCapacity(topLimit + 1)
+            var minTopScore = -Double.infinity
+            var scratch = FuzzyMatcher.ScratchBuffer()
+
+            for i in 0..<dirs.count {
+                let dir = dirs[i]
+                if !priorityPool.isEmpty && priorityPool[dir.canonicalPath] != nil {
                     continue
                 }
-                // Ultra-fast ASCII/UTF-8 subsequence pre-filter before running DP scorer.
-                guard fastMatchesAllTokens(tokens: tokens, lowercasePath: dir.lowercaseDisplayPath) else {
+                if let directPathCanonical, dir.canonicalPath == directPathCanonical {
                     continue
                 }
-                guard let m = FuzzyMatcher.match(query: query, name: dir.name, displayPath: dir.displayPath) else {
-                    continue
+
+                let baseScore: Double
+                if isPureASCIIQuery {
+                    guard fastMatchesAllTokensUTF8(tokens: asciiTokens, bytes: dir.lowercaseDisplayPathUTF8) else {
+                        continue
+                    }
+                    // UTF-8 self-synchronizing property: ASCII bytes (< 0x80) never collide with
+                    // multi-byte UTF-8 sequences (>= 0x80), so byte-level fastScore works on ALL
+                    // UTF-8 paths (including CJK folders) in Phase A without Character decoding!
+                    guard let s = FuzzyMatcher.fastScore(
+                        lowerTokensASCII: asciiTokens,
+                        hasSlashToken: hasSlashToken,
+                        name: dir.name,
+                        displayPath: dir.displayPath,
+                        scratch: &scratch
+                    ) else {
+                        continue
+                    }
+                    baseScore = s
+                } else {
+                    guard fastMatchesAllTokens(tokens: unicodeTokens, lowercasePath: dir.lowercaseDisplayPath) else {
+                        continue
+                    }
+                    guard let m = FuzzyMatcher.match(query: matchQuery, name: dir.name, displayPath: dir.displayPath) else {
+                        continue
+                    }
+                    baseScore = m.score
                 }
-                // Subtle recency tie-breaker from Tinycast's stored directory mtime.
+
                 var recencyBoost = 0.0
                 if dir.modifiedAt > 0 {
                     let ageDays = max(0, (nowEpoch - dir.modifiedAt) / 86400.0)
@@ -450,6 +506,50 @@ public enum DirectoryRanker {
                     else if ageDays < 7 { recencyBoost = 3.5 }
                     else if ageDays < 30 { recencyBoost = 1.5 }
                 }
+
+                let totalScore = baseScore + recencyBoost
+                let pathLen = dir.path.utf8.count
+
+                // O(1) fast rejection once buffer is full and score cannot enter top-K.
+                if topTinycast.count == topLimit && totalScore < minTopScore {
+                    continue
+                }
+
+                // Binary insert into descending top-K buffer (max size 50 -> <= 6 comparisons).
+                var lo = 0
+                var hi = topTinycast.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    let existing = topTinycast[mid]
+                    let isBetter: Bool
+                    if totalScore != existing.score {
+                        isBetter = totalScore > existing.score
+                    } else if pathLen != existing.pathLen {
+                        isBetter = pathLen < existing.pathLen
+                    } else {
+                        isBetter = dir.path < dirs[existing.idx].path
+                    }
+                    if isBetter {
+                        hi = mid
+                    } else {
+                        lo = mid + 1
+                    }
+                }
+                if lo < topLimit {
+                    topTinycast.insert((idx: i, score: totalScore, pathLen: pathLen), at: lo)
+                    if topTinycast.count > topLimit {
+                        topTinycast.removeLast()
+                    }
+                    if topTinycast.count == topLimit {
+                        minTopScore = topTinycast[topLimit - 1].score
+                    }
+                }
+            }
+
+            // Compute full highlight indices only for the surviving top candidates
+            for candidate in topTinycast {
+                let dir = dirs[candidate.idx]
+                let m = FuzzyMatcher.match(query: matchQuery, name: dir.name, displayPath: dir.displayPath)
                 scored.append(
                     DirectoryItem(
                         path: dir.path,
@@ -460,9 +560,9 @@ public enum DirectoryRanker {
                         isFavorite: false,
                         isOpenInFinder: false,
                         finderWindowIndex: nil,
-                        score: m.score + recencyBoost,
-                        matchedNameIndices: m.matchedNameIndices,
-                        matchedPathIndices: m.matchedPathIndices
+                        score: candidate.score,
+                        matchedNameIndices: m?.matchedNameIndices ?? [],
+                        matchedPathIndices: m?.matchedPathIndices ?? []
                     )
                 )
             }
@@ -531,6 +631,28 @@ public enum DirectoryRanker {
             }
         }
         return results
+    }
+
+    @inline(__always)
+    private static func fastMatchesAllTokensUTF8(tokens: [[UInt8]], bytes: [UInt8]) -> Bool {
+        for token in tokens {
+            let count = token.count
+            guard count > 0 else { continue }
+            var idx = 0
+            let target = token[0]
+            var cur = target
+            for b in bytes {
+                if b == cur {
+                    idx += 1
+                    if idx == count { break }
+                    cur = token[idx]
+                }
+            }
+            if idx < count {
+                return false
+            }
+        }
+        return true
     }
 
     @inline(__always)

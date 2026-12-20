@@ -91,10 +91,26 @@ public enum PathUtilities {
         return (normalized, false, false)
     }
 
-    /// Checks whether a directory exists without triggering automount hangs for disconnected volumes.
+    /// Checks whether a directory exists, rejecting unmounted `/Volumes/<name>` targets
+    /// immediately before probing deeper into potentially disconnected external or network shares.
     public static func directoryExists(_ path: String, fileManager: FileManager = .default) -> Bool {
         let normalized = normalizePath(path)
         guard !normalized.isEmpty else { return false }
+
+        if normalized.hasPrefix("/Volumes/") {
+            let components = normalized.split(separator: "/", omittingEmptySubsequences: true)
+            if components.count >= 2 {
+                let mountRoot = "/Volumes/" + components[1]
+                let mounted = fileManager.mountedVolumeURLs(
+                    includingResourceValuesForKeys: nil,
+                    options: [.skipHiddenVolumes]
+                ) ?? []
+                let isMounted = mounted.contains { normalizePath($0.path) == mountRoot }
+                    || fileManager.fileExists(atPath: mountRoot)
+                guard isMounted else { return false }
+            }
+        }
+
         var isDir: ObjCBool = false
         return fileManager.fileExists(atPath: normalized, isDirectory: &isDir) && isDir.boolValue
     }

@@ -169,6 +169,9 @@ public enum TinycastIndexReader {
             guard nonEmptyDirCount <= dirCount else {
                 throw TinycastIndexError.corruptHeader("nonEmptyDirectoryCount exceeds directoryCount")
             }
+            guard nodeCount <= totalSize else {
+                throw TinycastIndexError.corruptHeader("nodeCount exceeds file size")
+            }
 
             let updatedAt: Date? = (updatedAtRaw.isFinite && updatedAtRaw > 0)
                 ? Date(timeIntervalSince1970: updatedAtRaw)
@@ -192,7 +195,7 @@ public enum TinycastIndexReader {
             }
 
             // 2. Compute and validate all section offsets with overflow protection
-            let bitsetWords = (nodeCount + 63) / 64
+            let bitsetWords = (nodeCount / 64) + ((nodeCount % 64) == 0 ? 0 : 1)
 
             var cursor = headerSize
             func advance(count: Int, stride: Int, section: String) throws -> Int {
@@ -275,33 +278,41 @@ public enum TinycastIndexReader {
                 return idx
             }
 
-            // 4. Iterative DFS traversal over directories only (skips all file nodes)
+            // 4. Iterative DFS traversal over directories only (skips all file nodes).
+            // Resolve each root's canonical symlink target once so descendants inherit canonical paths
+            // with O(rootCount) syscalls and deduplicate cleanly against Finder/Favorites/zoxide.
             var directories: [IndexedDirectory] = []
             directories.reserveCapacity(dirCount)
 
+            let normalizedHome = PathUtilities.normalizePath(homeDirectory, homeDirectory: homeDirectory)
             var visited = [Bool](repeating: false, count: nodeCount)
-            var stack: [(nodeID: Int, path: String, depth: Int)] = []
+            var stack: [(nodeID: Int, path: String, canonicalPath: String, name: String, depth: Int)] = []
             stack.reserveCapacity(min(dirCount, 1024))
 
             for r in stride(from: Int(rootCount) - 1, through: 0, by: -1) {
                 guard isDirectory(nodeID: r) else { continue }
                 let rootNameID = Int(readUInt32LE(base, at: nameIDsOff + r * 4))
-                let rootPath = try readName(nameID: rootNameID)
-                guard !rootPath.isEmpty else { continue }
+                let rawRootPath = try readName(nameID: rootNameID)
+                guard !rawRootPath.isEmpty else { continue }
+                let rootPath = PathUtilities.normalizePath(rawRootPath, homeDirectory: normalizedHome)
+                let canonicalRoot = PathUtilities.canonicalPath(rootPath, homeDirectory: normalizedHome)
+                let rootName = PathUtilities.folderName(for: rootPath)
                 visited[r] = true
-                stack.append((nodeID: r, path: rootPath, depth: 0))
+                stack.append((nodeID: r, path: rootPath, canonicalPath: canonicalRoot, name: rootName, depth: 0))
             }
 
             while let frame = stack.popLast() {
                 let nodeID = frame.nodeID
                 let curPath = frame.path
+                let curCanon = frame.canonicalPath
                 let mtime = TimeInterval(readUInt32LE(base, at: mtimesOff + nodeID * 4))
 
                 directories.append(
                     IndexedDirectory(
-                        path: curPath,
-                        canonicalPath: curPath,
-                        homeDirectory: homeDirectory,
+                        preNormalizedPath: curPath,
+                        canonicalPath: curCanon,
+                        name: frame.name,
+                        normalizedHome: normalizedHome,
                         modifiedAt: mtime
                     )
                 )
@@ -320,7 +331,8 @@ public enum TinycastIndexReader {
                     )
                 }
 
-                let basePrefix = (curPath == "/") ? "" : (curPath.hasSuffix("/") ? String(curPath.dropLast()) : curPath)
+                let basePrefix = (curPath == "/") ? "" : curPath
+                let canonPrefix = (curCanon == "/") ? "" : curCanon
                 for childID in stride(from: childEnd - 1, through: firstChild, by: -1) {
                     guard isDirectory(nodeID: childID), !visited[childID] else { continue }
                     visited[childID] = true
@@ -328,7 +340,8 @@ public enum TinycastIndexReader {
                     let childName = try readName(nameID: childNameID)
                     guard !childName.isEmpty else { continue }
                     let childPath = basePrefix + "/" + childName
-                    stack.append((nodeID: childID, path: childPath, depth: frame.depth + 1))
+                    let childCanon = (canonPrefix == basePrefix) ? childPath : (canonPrefix + "/" + childName)
+                    stack.append((nodeID: childID, path: childPath, canonicalPath: childCanon, name: childName, depth: frame.depth + 1))
                 }
             }
 
@@ -373,7 +386,11 @@ public final class TinycastIndexStore: @unchecked Sendable {
         let fileSize: UInt64
     }
 
-    private let lock = NSLock()
+    /// Fast state lock: held only for in-memory snapshot reads and commits so `snapshot()` never blocks on I/O.
+    private let stateLock = NSLock()
+    /// Serializes disk reads/parses so concurrent cold-start calls never run duplicate parses.
+    private let loadLock = NSLock()
+
     private let homeDirectory: String
     private let minStatInterval: TimeInterval
 
@@ -383,6 +400,7 @@ public final class TinycastIndexStore: @unchecked Sendable {
     private var lastStatTime: Date = .distantPast
     private var enabled: Bool
     private var indexPath: String
+    private var configGeneration: UInt64 = 0
 
     public init(
         indexPath: String = JumpBarConfig.defaultTinycastIndexPath,
@@ -400,87 +418,119 @@ public final class TinycastIndexStore: @unchecked Sendable {
     }
 
     /// Updates enabled state or custom index file path without triggering disk scanning.
+    /// Increments `configGeneration` so any in-flight background load cannot overwrite newer settings.
     public func configure(enabled: Bool, indexPath: String) {
         let normalized = PathUtilities.normalizePath(indexPath, homeDirectory: homeDirectory)
-        lock.lock()
-        let pathChanged = (normalized != self.indexPath)
-        let enabledChanged = (enabled != self.enabled)
-        self.enabled = enabled
-        self.indexPath = normalized
-        if !enabled {
-            self.cachedDirectories = []
-            self.cachedFingerprint = nil
-            self.cachedStatus = .disabled(indexPath: normalized)
-        } else if pathChanged || enabledChanged {
-            self.cachedFingerprint = nil
-            self.lastStatTime = .distantPast
+        stateLock.withLock {
+            let pathChanged = (normalized != self.indexPath)
+            let enabledChanged = (enabled != self.enabled)
+            guard pathChanged || enabledChanged else { return }
+
+            self.configGeneration &+= 1
+            self.enabled = enabled
+            self.indexPath = normalized
+            if !enabled {
+                self.cachedDirectories = []
+                self.cachedFingerprint = nil
+                self.cachedStatus = .disabled(indexPath: normalized)
+            } else {
+                self.cachedDirectories = []
+                self.cachedFingerprint = nil
+                self.lastStatTime = .distantPast
+                self.cachedStatus = .notFound(expectedPath: normalized)
+            }
         }
-        lock.unlock()
     }
 
     /// Instant in-memory snapshot of currently loaded Tinycast directories (non-blocking).
     public func snapshot() -> (directories: [IndexedDirectory], status: TinycastIndexStatus) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (cachedDirectories, cachedStatus)
+        stateLock.withLock {
+            (cachedDirectories, cachedStatus)
+        }
     }
 
     /// Checks `mtime`/`size` and lazily reloads `index.bin` only if modified since the last load.
+    /// Deduplicates concurrent parses via `loadLock` and validates `configGeneration` before committing.
     @discardableResult
     public func refreshIfNeeded(force: Bool = false) -> TinycastIndexStatus {
-        let now = Date()
-        lock.lock()
-        let isEnabled = enabled
-        let path = indexPath
-        let prevFingerprint = cachedFingerprint
-        let prevStatus = cachedStatus
-        let elapsed = now.timeIntervalSince(lastStatTime)
-        if !isEnabled {
-            cachedStatus = .disabled(indexPath: path)
-            let status = cachedStatus
-            lock.unlock()
-            return status
+        // Fast check without acquiring loadLock when already throttled or disabled.
+        let quickResult: TinycastIndexStatus? = stateLock.withLock {
+            if !enabled {
+                cachedStatus = .disabled(indexPath: indexPath)
+                return cachedStatus
+            }
+            if !force,
+               cachedFingerprint != nil,
+               Date().timeIntervalSince(lastStatTime) < minStatInterval {
+                return cachedStatus
+            }
+            return nil
         }
-        if !force && elapsed < minStatInterval && prevFingerprint != nil {
-            lock.unlock()
-            return prevStatus
-        }
-        lastStatTime = now
-        lock.unlock()
+        if let quickResult { return quickResult }
 
+        loadLock.lock()
+        defer { loadLock.unlock() }
+
+        let now = Date()
+        let prep: (startGen: UInt64, path: String, prevFingerprint: FileFingerprint?, earlyStatus: TinycastIndexStatus?) = stateLock.withLock {
+            if !enabled {
+                cachedStatus = .disabled(indexPath: indexPath)
+                return (configGeneration, indexPath, nil, cachedStatus)
+            }
+            if !force,
+               cachedFingerprint != nil,
+               now.timeIntervalSince(lastStatTime) < minStatInterval {
+                return (configGeneration, indexPath, cachedFingerprint, cachedStatus)
+            }
+            lastStatTime = now
+            return (configGeneration, indexPath, cachedFingerprint, nil)
+        }
+
+        if let early = prep.earlyStatus {
+            return early
+        }
+
+        let startGen = prep.startGen
+        let path = prep.path
         let fm = FileManager.default
+
+        func commitIfCurrent(
+            directories: [IndexedDirectory],
+            fingerprint: FileFingerprint?,
+            status: TinycastIndexStatus
+        ) -> TinycastIndexStatus {
+            stateLock.withLock {
+                guard self.configGeneration == startGen, self.enabled, self.indexPath == path else {
+                    return self.cachedStatus
+                }
+                self.cachedDirectories = directories
+                self.cachedFingerprint = fingerprint
+                self.cachedStatus = status
+                return status
+            }
+        }
+
         guard fm.fileExists(atPath: path) else {
-            lock.lock()
-            cachedDirectories = []
-            cachedFingerprint = nil
-            cachedStatus = .notFound(expectedPath: path)
-            let status = cachedStatus
-            lock.unlock()
-            return status
+            return commitIfCurrent(directories: [], fingerprint: nil, status: .notFound(expectedPath: path))
         }
 
         let attrs: [FileAttributeKey: Any]
         do {
             attrs = try fm.attributesOfItem(atPath: path)
         } catch {
-            lock.lock()
-            cachedDirectories = []
-            cachedFingerprint = nil
-            cachedStatus = .incompatible(reason: error.localizedDescription, indexPath: path)
-            let status = cachedStatus
-            lock.unlock()
-            return status
+            return commitIfCurrent(
+                directories: [],
+                fingerprint: nil,
+                status: .incompatible(reason: error.localizedDescription, indexPath: path)
+            )
         }
 
         let mtime = (attrs[.modificationDate] as? Date) ?? .distantPast
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         let currentFingerprint = FileFingerprint(path: path, modificationDate: mtime, fileSize: size)
 
-        if !force && currentFingerprint == prevFingerprint {
-            lock.lock()
-            let status = cachedStatus
-            lock.unlock()
-            return status
+        if !force && currentFingerprint == prep.prevFingerprint {
+            return stateLock.withLock { cachedStatus }
         }
 
         do {
@@ -491,28 +541,19 @@ public final class TinycastIndexStore: @unchecked Sendable {
                 updatedAt: parsed.header.updatedAt ?? mtime,
                 indexPath: path
             )
-            lock.lock()
-            cachedDirectories = parsed.directories
-            cachedFingerprint = currentFingerprint
-            cachedStatus = status
-            lock.unlock()
-            return status
+            return commitIfCurrent(directories: parsed.directories, fingerprint: currentFingerprint, status: status)
         } catch let err as TinycastIndexError {
-            lock.lock()
-            cachedDirectories = []
-            cachedFingerprint = nil
-            cachedStatus = .incompatible(reason: err.description, indexPath: path)
-            let status = cachedStatus
-            lock.unlock()
-            return status
+            return commitIfCurrent(
+                directories: [],
+                fingerprint: nil,
+                status: .incompatible(reason: err.description, indexPath: path)
+            )
         } catch {
-            lock.lock()
-            cachedDirectories = []
-            cachedFingerprint = nil
-            cachedStatus = .incompatible(reason: error.localizedDescription, indexPath: path)
-            let status = cachedStatus
-            lock.unlock()
-            return status
+            return commitIfCurrent(
+                directories: [],
+                fingerprint: nil,
+                status: .incompatible(reason: error.localizedDescription, indexPath: path)
+            )
         }
     }
 }

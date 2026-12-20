@@ -129,19 +129,19 @@ public final class ZoxideLoader: @unchecked Sendable {
                     continuation.resume(returning: result)
                 }
 
-                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler {
-                    if process.isRunning {
-                        process.terminate()
-                    }
-                    complete([])
-                }
-                timer.resume()
-
                 do {
                     try process.run()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                    timer.schedule(deadline: .now() + timeoutSeconds)
+                    timer.setEventHandler {
+                        if process.isRunning {
+                            process.terminate()
+                        }
+                        complete([])
+                    }
+                    timer.resume()
+
+                    let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
                     process.waitUntilExit()
                     timer.cancel()
                     guard process.terminationStatus == 0,
@@ -151,7 +151,6 @@ public final class ZoxideLoader: @unchecked Sendable {
                     }
                     complete(Self.parseOutput(text))
                 } catch {
-                    timer.cancel()
                     complete([])
                 }
             }

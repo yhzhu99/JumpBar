@@ -16,6 +16,8 @@ public final class ConfigStore: @unchecked Sendable {
     public static let maxRecentFinderCount = 30
 
     private let lock = NSLock()
+    /// Serial background queue guarantees strictly ordered atomic disk writes without blocking callers.
+    private let writeQueue = DispatchQueue(label: "com.yhzhu99.JumpBar.ConfigStore.write", qos: .utility)
     public let configURL: URL
     private var _config: JumpBarConfig
     private let resolveBookmarks: Bool
@@ -27,17 +29,24 @@ public final class ConfigStore: @unchecked Sendable {
     }
 
     public var config: JumpBarConfig {
-        lock.lock()
-        defer { lock.unlock() }
-        return _config
+        lock.withLock { _config }
     }
 
     public func update(_ mutate: (inout JumpBarConfig) -> Void) {
-        lock.lock()
-        mutate(&_config)
-        let snapshot = _config
-        lock.unlock()
-        saveToDisk(snapshot)
+        let url = configURL
+        lock.withLock {
+            mutate(&_config)
+            let snapshot = _config
+            // Enqueue inside `lock` so write order strictly matches mutation order.
+            writeQueue.async {
+                Self.write(snapshot, to: url)
+            }
+        }
+    }
+
+    /// Waits for all queued asynchronous config writes to finish flushing to disk.
+    public func flushPendingWrites() {
+        writeQueue.sync {}
     }
 
     // MARK: - Favorites
@@ -236,10 +245,6 @@ public final class ConfigStore: @unchecked Sendable {
             }
         }
         return decoded
-    }
-
-    private func saveToDisk(_ snapshot: JumpBarConfig) {
-        Self.write(snapshot, to: configURL)
     }
 
     private static func write(_ cfg: JumpBarConfig, to url: URL) {
