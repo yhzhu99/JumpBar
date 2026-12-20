@@ -124,7 +124,14 @@ public enum DialogHeuristics {
             || candidate.childIdentifiers.contains("NS_OPEN_SAVE_DISCLOSURE_TRIANGLE")
             || candidate.childIdentifiers.contains("nameFieldLabel")
         let lowerOK = candidate.okButtonTitle.lowercased()
-        let okSuggestsSave = lowerOK.hasPrefix("save") || lowerOK.hasPrefix("export")
+        let okSuggestsSave = lowerOK.hasPrefix("save")
+            || lowerOK.hasPrefix("export")
+            || lowerOK.hasPrefix("存储")
+            || lowerOK.hasPrefix("存儲")
+            || lowerOK.hasPrefix("保存")
+            || lowerOK.hasPrefix("导出")
+            || lowerOK.hasPrefix("匯出")
+            || lowerOK.hasPrefix("書き出す")
         let descSuggestsSave = candidate.description.lowercased().contains("save")
 
         if savePanelIdentifiers.contains(candidate.identifier) || hasSaveField {

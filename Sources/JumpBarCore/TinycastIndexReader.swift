@@ -91,6 +91,9 @@ public enum TinycastIndexReader {
     public static let headerSize = 96
     public static let supportedVersion: UInt32 = 2
     private static let maxTraversalDepth = 128
+    /// Hard safety cap on the lowercase file-name arena (well below `Int32.max`) to prevent
+    /// malformed deduplicated `nameID` amplification from exhausting memory or overflowing `Int32`.
+    private static let maxArenaBytes = 256 * 1024 * 1024
 
     /// Parses both directories and files from raw `index.bin` bytes with strict bounds checking.
     public static func parseIndex(
@@ -145,6 +148,9 @@ public enum TinycastIndexReader {
             }
             guard dirCount <= nodeCount else {
                 throw TinycastIndexError.corruptHeader("directoryCount exceeds nodeCount")
+            }
+            guard dirCount <= Int(Int32.max) else {
+                throw TinycastIndexError.corruptHeader("directoryCount overflows Int32")
             }
             guard nonEmptyDirCount <= dirCount else {
                 throw TinycastIndexError.corruptHeader("nonEmptyDirectoryCount exceeds directoryCount")
@@ -294,6 +300,9 @@ public enum TinycastIndexReader {
                 let curCanon = frame.canonicalPath
                 let mtime = TimeInterval(readUInt32LE(base, at: mtimesOff + nodeID * 4))
 
+                guard directories.count < Int(Int32.max) else {
+                    throw TinycastIndexError.outOfBoundsReference("directory table overflows Int32")
+                }
                 let currentDirArrayIndex = Int32(directories.count)
                 directories.append(
                     IndexedDirectory(
@@ -344,8 +353,7 @@ public enum TinycastIndexReader {
                             depth: frame.depth + 1
                         ))
                     } else {
-                        // Fast zero-Unicode-overhead ASCII lowercasing directly into contiguous arena.
-                        let lowerOff = Int32(fileLowerNameArena.count)
+                        // Fast zero-Unicode-overhead ASCII lowercasing directly into bounded contiguous arena.
                         var isPureASCII = true
                         for i in 0..<slice.count {
                             if ptr[i] >= 0x80 {
@@ -353,13 +361,21 @@ public enum TinycastIndexReader {
                                 break
                             }
                         }
+                        let lowerOff = Int32(fileLowerNameArena.count)
                         if isPureASCII {
+                            guard slice.count <= maxArenaBytes - fileLowerNameArena.count else {
+                                throw TinycastIndexError.outOfBoundsReference("fileLowerNameArena exceeds limit")
+                            }
                             for i in 0..<slice.count {
                                 let b = ptr[i]
                                 fileLowerNameArena.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
                             }
                         } else {
-                            fileLowerNameArena.append(contentsOf: childName.lowercased().utf8)
+                            let lowerUTF8 = childName.lowercased().utf8
+                            guard lowerUTF8.count <= maxArenaBytes - fileLowerNameArena.count else {
+                                throw TinycastIndexError.outOfBoundsReference("fileLowerNameArena exceeds limit")
+                            }
+                            fileLowerNameArena.append(contentsOf: lowerUTF8)
                         }
                         let lowerLen = Int32(fileLowerNameArena.count) - lowerOff
                         let fileMtime = TimeInterval(readUInt32LE(base, at: mtimesOff + childID * 4))

@@ -601,7 +601,9 @@ public enum DirectoryRanker {
                                 ) else { continue }
                                 let total = s + recencyBonus(mtime: f.modifiedAt)
                                 if topHits.count == topLimit && total < minTopScore { continue }
-                                let parentLen = dirs[Int(f.parentDirIndex)].path.utf8.count
+                                let pIdx = Int(f.parentDirIndex)
+                                guard pIdx >= 0, pIdx < dirs.count else { continue }
+                                let parentLen = dirs[pIdx].path.utf8.count
                                 insertTopHit(TopHit(isFile: true, index: i, score: total, pathLen: parentLen + 1 + f.name.utf8.count))
                             }
                         } else {
@@ -625,7 +627,9 @@ public enum DirectoryRanker {
                                 ) else { continue }
                                 let total = s + recencyBonus(mtime: f.modifiedAt)
                                 if topHits.count == topLimit && total < minTopScore { continue }
-                                let parentLen = dirs[Int(f.parentDirIndex)].path.utf8.count
+                                let pIdx = Int(f.parentDirIndex)
+                                guard pIdx >= 0, pIdx < dirs.count else { continue }
+                                let parentLen = dirs[pIdx].path.utf8.count
                                 insertTopHit(TopHit(isFile: true, index: i, score: total, pathLen: parentLen + 1 + f.name.utf8.count))
                             }
                         }
@@ -645,7 +649,6 @@ public enum DirectoryRanker {
                             let parentScalarRuns: [[UInt8]] = parentIsASCII ? [] : parentPart.unicodeScalars.map { Array(String($0).utf8) }
                             let leafScalars: [UInt32] = leafIsASCII ? [] : leafPart.unicodeScalars.map(\.value)
                             let leafScalarRuns: [[UInt8]] = leafIsASCII ? [] : leafPart.unicodeScalars.map { Array(String($0).utf8) }
-                            let parentHasSlash = parentPart.contains("/")
 
                             // Pre-filter parent dirs cheaply (<0.3 ms), then lazily compute & cache parent
                             // DP score ONLY for directories that actually contain a file matching `leafPart`!
@@ -682,10 +685,12 @@ public enum DirectoryRanker {
                                     }
                                     let d = dirs[dIdx]
                                     let computed: Double?
+                                    // Always score parent as a path segment (`hasSlashToken: true`) so
+                                    // Mode 2 never double-dips basename exact-match bonuses against exact folders.
                                     if parentIsASCII {
                                         computed = FuzzyMatcher.fastScore(
                                             lowerTokensASCII: [parentBytes],
-                                            hasSlashToken: parentHasSlash,
+                                            hasSlashToken: true,
                                             name: d.name,
                                             displayPath: d.displayPath,
                                             scratch: &scratch
@@ -693,7 +698,7 @@ public enum DirectoryRanker {
                                     } else {
                                         computed = FuzzyMatcher.fastScoreUnicode(
                                             lowerTokenScalars: [parentScalars],
-                                            hasSlashToken: parentHasSlash,
+                                            hasSlashToken: true,
                                             name: d.name,
                                             displayPath: d.displayPath,
                                             scratch: &scratch
@@ -707,7 +712,7 @@ public enum DirectoryRanker {
                                 for i in 0..<files.count {
                                     let f = files[i]
                                     let pIdx = Int(f.parentDirIndex)
-                                    guard dirMatchesParent[pIdx] else { continue }
+                                    guard pIdx >= 0, pIdx < dirs.count, dirMatchesParent[pIdx] else { continue }
 
                                     let combined: Double
                                     if leafBytes.isEmpty {
@@ -741,7 +746,7 @@ public enum DirectoryRanker {
                                         }
                                         let pScore = parentScore(for: pIdx)
                                         guard pScore > -1e8 else { continue }
-                                        combined = leafScore + pScore * 0.45 + recencyBonus(mtime: f.modifiedAt)
+                                        combined = leafScore + pScore * 0.30 + recencyBonus(mtime: f.modifiedAt)
                                     }
                                     if topHits.count == topLimit && combined < minTopScore { continue }
                                     let parentLen = dirs[pIdx].path.utf8.count
@@ -750,48 +755,112 @@ public enum DirectoryRanker {
                             }
                         }
                     } else {
-                        // Fast Mode 3: Multi-token query (e.g., "wx readme", "jumpbar swift", "docs arch pdf")
-                        // Precompute which tokens already match each parent directory (~0.5 ms across 7.8k dirs).
+                        // Fast Mode 3: Multi-token query (e.g., "wx readme", "docs/arch md", "jumpbar swift")
+                        // Supports both slash tokens (splitting parentPart / leafPart) and Unicode scalar-run prefilters.
                         let tCount = min(tokenUTF8.count, 32)
                         let fullMask: UInt32 = (tCount == 32) ? UInt32.max : ((UInt32(1) << tCount) &- 1)
+
+                        var isSlashTok = [Bool](repeating: false, count: tCount)
+                        var slashParentUTF8 = [[UInt8]](repeating: [], count: tCount)
+                        var slashLeafUTF8 = [[UInt8]](repeating: [], count: tCount)
+                        var slashParentRuns = [[[UInt8]]](repeating: [], count: tCount)
+                        var slashLeafRuns = [[[UInt8]]](repeating: [], count: tCount)
+
+                        for tk in 0..<tCount {
+                            let tok = tokenStrings[tk]
+                            if let slashIdx = tok.lastIndex(of: "/") {
+                                isSlashTok[tk] = true
+                                let pStr = String(tok[..<slashIdx])
+                                let lStr = String(tok[tok.index(after: slashIdx)...])
+                                slashParentUTF8[tk] = Array(pStr.utf8)
+                                slashLeafUTF8[tk] = Array(lStr.utf8)
+                                if !isPureASCIIQuery {
+                                    slashParentRuns[tk] = pStr.unicodeScalars.map { Array(String($0).utf8) }
+                                    slashLeafRuns[tk] = lStr.unicodeScalars.map { Array(String($0).utf8) }
+                                }
+                            }
+                        }
+
                         var dirMask = [UInt32](repeating: 0, count: dirs.count)
+                        var dirSlashParentMask = [UInt32](repeating: 0, count: dirs.count)
                         for dIdx in 0..<dirs.count {
                             let dBytes = dirs[dIdx].lowercaseDisplayPathUTF8
                             var mask: UInt32 = 0
+                            var sMask: UInt32 = 0
                             for tk in 0..<tCount {
-                                if fastMatchesSingleUTF8(token: tokenUTF8[tk], bytes: dBytes) {
+                                let matchedFull: Bool
+                                if isPureASCIIQuery {
+                                    matchedFull = fastMatchesSingleUTF8(token: tokenUTF8[tk], bytes: dBytes)
+                                } else {
+                                    matchedFull = fastMatchesScalarRuns(scalarRuns: tokenScalarUTF8Runs[tk], bytes: dBytes)
+                                }
+                                if matchedFull {
                                     mask |= (UInt32(1) << tk)
+                                }
+                                if isSlashTok[tk] {
+                                    let pMatched: Bool
+                                    if slashParentUTF8[tk].isEmpty {
+                                        pMatched = true
+                                    } else if isPureASCIIQuery {
+                                        pMatched = fastMatchesSingleUTF8(token: slashParentUTF8[tk], bytes: dBytes)
+                                    } else {
+                                        pMatched = fastMatchesScalarRuns(scalarRuns: slashParentRuns[tk], bytes: dBytes)
+                                    }
+                                    if pMatched {
+                                        sMask |= (UInt32(1) << tk)
+                                    }
                                 }
                             }
                             dirMask[dIdx] = mask
+                            dirSlashParentMask[dIdx] = sMask
                         }
 
-                        // Evaluate files: any token not satisfied by parent directory MUST match the filename!
+                        @inline(__always)
+                        func matchesFilenameToken(_ tk: Int, off: Int, len: Int) -> Bool {
+                            if isSlashTok[tk] {
+                                if slashLeafUTF8[tk].isEmpty { return true }
+                                if isPureASCIIQuery {
+                                    return fastMatchesSliceUTF8(token: slashLeafUTF8[tk], arena: arenaBuf, offset: off, length: len)
+                                }
+                                return fastMatchesSliceScalarRuns(scalarRuns: slashLeafRuns[tk], arena: arenaBuf, offset: off, length: len)
+                            } else {
+                                if isPureASCIIQuery {
+                                    return fastMatchesSliceUTF8(token: tokenUTF8[tk], arena: arenaBuf, offset: off, length: len)
+                                }
+                                return fastMatchesSliceScalarRuns(scalarRuns: tokenScalarUTF8Runs[tk], arena: arenaBuf, offset: off, length: len)
+                            }
+                        }
+
+                        // Evaluate files: any token not already matched by parent directory MUST match via filename
+                        // (or parentPart + leafPart for slash tokens).
                         for i in 0..<files.count {
                             let f = files[i]
                             let pIdx = Int(f.parentDirIndex)
+                            guard pIdx >= 0, pIdx < dirs.count else { continue }
                             let missingMask = fullMask & ~dirMask[pIdx]
                             let off = Int(f.lowerNameOffset)
                             let len = Int(f.lowerNameLength)
 
-                            // Require at least one token to match the filename OR all tokens to be satisfied
-                            // across parent + filename; first verify every missing token matches filename!
                             if missingMask != 0 {
                                 var allMissingMatched = true
                                 var mBits = missingMask
                                 while mBits != 0 {
                                     let tk = mBits.trailingZeroBitCount
                                     mBits &= (mBits &- 1)
-                                    if !fastMatchesSliceUTF8(token: tokenUTF8[tk], arena: arenaBuf, offset: off, length: len) {
+                                    if isSlashTok[tk] && ((dirSlashParentMask[pIdx] & (UInt32(1) << tk)) == 0) {
+                                        allMissingMatched = false
+                                        break
+                                    }
+                                    if !matchesFilenameToken(tk, off: off, len: len) {
                                         allMissingMatched = false
                                         break
                                     }
                                 }
                                 guard allMissingMatched else { continue }
                             } else {
-                                // All tokens already matched parent dir: only surface file if at least the last token
-                                // also hits the filename (avoids flooding 500 sibling files when searching a folder pair).
-                                guard fastMatchesSliceUTF8(token: tokenUTF8[tCount - 1], arena: arenaBuf, offset: off, length: len) else {
+                                // All tokens already matched parent dir: require the last token (or its leaf)
+                                // to also hit the filename so folder-pair queries don't flood unrelated sibling files.
+                                guard matchesFilenameToken(tCount - 1, off: off, len: len) else {
                                     continue
                                 }
                             }
@@ -826,10 +895,14 @@ public enum DirectoryRanker {
                 }
             }
 
-            // 3C. Materialize full paths & character highlight indices ONLY for the top <= 50 winners!
+            // 3C. Materialize full paths & character highlight indices ONLY for the top <= 50 winners,
+            // deduplicating intra-index canonical paths (e.g., symlinked roots pointing to the same tree).
+            var seenTinycastCanonicals = Set<String>()
+            seenTinycastCanonicals.reserveCapacity(topHits.count)
             for hit in topHits {
                 if !hit.isFile {
                     let dir = dirs[hit.index]
+                    guard seenTinycastCanonicals.insert(dir.canonicalPath).inserted else { continue }
                     let m = FuzzyMatcher.match(query: matchQuery, name: dir.name, displayPath: dir.displayPath)
                     scored.append(
                         DirectoryItem(
@@ -853,6 +926,7 @@ public enum DirectoryRanker {
                     let canonPath = tcIndex.canonicalPath(for: f)
                     if hasPriority && priorityPool[canonPath] != nil { continue }
                     if let directPathCanonical, canonPath == directPathCanonical { continue }
+                    guard seenTinycastCanonicals.insert(canonPath).inserted else { continue }
                     let parentDisplay = dirs[Int(f.parentDirIndex)].displayPath
                     let displayPath = tcIndex.displayPath(for: f)
                     let m = FuzzyMatcher.match(query: matchQuery, name: f.name, displayPath: displayPath)
@@ -975,6 +1049,9 @@ public enum DirectoryRanker {
     ) -> Bool {
         let count = token.count
         guard count > 0 else { return true }
+        guard offset >= 0, length >= 0, offset <= arena.count, length <= arena.count - offset else {
+            return false
+        }
         guard count <= length else { return false }
         var idx = 0
         var cur = token[0]
@@ -1038,6 +1115,9 @@ public enum DirectoryRanker {
         offset: Int,
         length: Int
     ) -> Bool {
+        guard offset >= 0, length >= 0, offset <= arena.count, length <= arena.count - offset else {
+            return false
+        }
         let end = offset + length
         var pos = offset
         for run in scalarRuns {

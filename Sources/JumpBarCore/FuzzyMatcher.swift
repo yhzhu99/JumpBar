@@ -761,6 +761,19 @@ public enum FuzzyMatcher {
         return v
     }
 
+    /// Returns true for caseless East Asian script ranges (CJK, Kana, Hangul) so we skip
+    /// `String.lowercased()` allocations on CJK paths while still full-Unicode-lowercasing
+    /// Cyrillic, Greek, Extended Latin, and other cased scripts.
+    @inline(__always)
+    private static func isCaselessScriptScalar(_ v: UInt32) -> Bool {
+        (v >= 0x2E80 && v <= 0x9FFF)
+            || (v >= 0xAC00 && v <= 0xD7AF)
+            || (v >= 0xF900 && v <= 0xFAFF)
+            || (v >= 0xFE30 && v <= 0xFE6F)
+            || (v >= 0xFF00 && v <= 0xFFEF)
+            || (v >= 0x20000 && v <= 0x2FA1F)
+    }
+
     @inline(__always)
     private static func scalarBoundaryBonus(at i: Int, scalar c: UInt32, prev: UInt32, isBasename: Bool, lastSlash: Int) -> Double {
         var bonus = 0.0
@@ -794,12 +807,34 @@ public enum FuzzyMatcher {
         scratch.scalarLower.removeAll(keepingCapacity: true)
         var lastSlash = -1
         var idx = 0
+        var needsFullUnicodeLowercase = false
         for sc in target.unicodeScalars {
             let v = sc.value
             if !isBasename && v == 0x2F { lastSlash = idx }
             scratch.scalarOrig.append(v)
+            if v >= 0x80 && !isCaselessScriptScalar(v) && !(v >= 0xC0 && v <= 0xFF) {
+                needsFullUnicodeLowercase = true
+            }
             scratch.scalarLower.append(scalarLower(v))
             idx += 1
+        }
+
+        if needsFullUnicodeLowercase {
+            scratch.scalarLower.removeAll(keepingCapacity: true)
+            let lowered = target.lowercased()
+            for sc in lowered.unicodeScalars {
+                scratch.scalarLower.append(sc.value)
+            }
+            // Keep scalarOrig aligned if multi-scalar case folding (e.g. Turkish İ -> i + combining dot) changed length.
+            if scratch.scalarOrig.count != scratch.scalarLower.count {
+                scratch.scalarOrig = scratch.scalarLower
+                if !isBasename {
+                    lastSlash = -1
+                    for i in 0..<scratch.scalarOrig.count where scratch.scalarOrig[i] == 0x2F {
+                        lastSlash = i
+                    }
+                }
+            }
         }
 
         let tCount = scratch.scalarLower.count
