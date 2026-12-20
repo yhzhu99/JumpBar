@@ -417,4 +417,41 @@ struct DirectoryRankerTests {
         #expect(matchingCanon.count == 1)
         #expect(matchingCanon.first?.isDirectory == true)
     }
+
+    @Test("Direct path completions skip filesystem enumeration on TCC-protected user folders while keeping non-TCC completions (P1-4)")
+    func directPathCompletionsGuardTCCFolders() throws {
+        let fakeHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-tcc-home-\(UUID().uuidString)", isDirectory: true)
+        let desktop = fakeHome.appendingPathComponent("Desktop", isDirectory: true)
+        let documents = fakeHome.appendingPathComponent("Documents", isDirectory: true)
+        let downloads = fakeHome.appendingPathComponent("Downloads", isDirectory: true)
+        let cloud = fakeHome.appendingPathComponent("Library/CloudStorage", isDirectory: true)
+        let projects = fakeHome.appendingPathComponent("Projects", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: desktop.appendingPathComponent("SecretDesktopDir"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: documents.appendingPathComponent("SecretDocDir"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: downloads.appendingPathComponent("SecretDlDir"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cloud.appendingPathComponent("Dropbox"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: projects.appendingPathComponent("AlphaProj"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+
+        for (query, forbiddenChild) in [
+            ("~/Desktop/", "SecretDesktopDir"),
+            ("~/Documents/", "SecretDocDir"),
+            ("~/Downloads/", "SecretDlDir"),
+            ("~/Library/CloudStorage/", "Dropbox")
+        ] {
+            let items = DirectoryRanker.rank(
+                context: RankingContext(query: query, homeDirectory: fakeHome.path)
+            ).flatMap(\.items)
+            #expect(!items.contains(where: { $0.name == forbiddenChild }),
+                    "Expected \(query) to skip filesystem contentsOfDirectory enumeration")
+        }
+
+        // Non-TCC directories under home still provide immediate completions
+        let projectItems = DirectoryRanker.rank(
+            context: RankingContext(query: "~/Projects/", homeDirectory: fakeHome.path)
+        ).flatMap(\.items)
+        #expect(projectItems.contains(where: { $0.name == "AlphaProj" && $0.isDirectory }))
+    }
 }

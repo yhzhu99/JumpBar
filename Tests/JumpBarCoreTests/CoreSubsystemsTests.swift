@@ -415,6 +415,34 @@ struct CoreSubsystemsTests {
         #expect(hysteresis.recordMiss(now: t0.addingTimeInterval(0.20), isJumpInProgress: false) == true)
         hysteresis.reset()
         #expect(hysteresis.consecutiveMisses == 0)
+
+        // 6. P0-1 regression: Escape cleanup ONLY fires when host app is frontmost AND GoToWindow is confirmed .stillOpen
+        #expect(DialogHeuristics.shouldSendEscapeToDismissGoToSheet(isHostFrontmost: true, presence: .stillOpen) == true)
+        #expect(DialogHeuristics.shouldSendEscapeToDismissGoToSheet(isHostFrontmost: true, presence: .confirmedGone) == false)
+        #expect(DialogHeuristics.shouldSendEscapeToDismissGoToSheet(isHostFrontmost: true, presence: .indeterminateAXError) == false)
+        #expect(DialogHeuristics.shouldSendEscapeToDismissGoToSheet(isHostFrontmost: false, presence: .stillOpen) == false)
+        #expect(DialogHeuristics.shouldSendEscapeToDismissGoToSheet(isHostFrontmost: false, presence: .confirmedGone) == false)
+        #expect(DialogHeuristics.shouldSendEscapeToDismissGoToSheet(isHostFrontmost: false, presence: .indeterminateAXError) == false)
+
+        // 7. P2-2 regression: tracked CGWindowID (:win:) identity never regresses to :ax: during fast drag/resize
+        #expect(
+            DialogHeuristics.stabilizeTrackedWindowIdentity(
+                previousIdentity: "pid:16152:win:40210",
+                resolvedIdentity: "pid:16152:ax:987654"
+            ) == "pid:16152:win:40210"
+        )
+        #expect(
+            DialogHeuristics.stabilizeTrackedWindowIdentity(
+                previousIdentity: "pid:16152:win:40210",
+                resolvedIdentity: "pid:16152:win:40999"
+            ) == "pid:16152:win:40999"
+        )
+        #expect(
+            DialogHeuristics.stabilizeTrackedWindowIdentity(
+                previousIdentity: "pid:16152:ax:987654",
+                resolvedIdentity: "pid:16152:win:40210"
+            ) == "pid:16152:win:40210"
+        )
     }
 
     @Test("ConfigStore backs up corrupt config.json before resetting and prunes dead history without touching Favorites")
@@ -505,6 +533,16 @@ struct CoreSubsystemsTests {
         try Data(failingScript.utf8).write(to: fakeBin)
         let afterFail = await loader.loadEntries(forceRefresh: true)
         #expect(afterFail == [ZoxideEntry(path: "/tmp", score: 25.0)])
+        #expect(loader.cachedSnapshot() == [ZoxideEntry(path: "/tmp", score: 25.0)])
+
+        // P1-1 regression: hung subprocess timeout unwinds cleanly without cross-thread FileHandle.close and preserves cache
+        let hangingScript = "#!/bin/sh\nsleep 5\n"
+        try Data(hangingScript.utf8).write(to: fakeBin)
+        let start = CFAbsoluteTimeGetCurrent()
+        let afterTimeout = await loader.loadEntries(forceRefresh: true, timeoutSeconds: 0.15)
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        #expect(elapsed < 1.5)
+        #expect(afterTimeout == [ZoxideEntry(path: "/tmp", score: 25.0)])
         #expect(loader.cachedSnapshot() == [ZoxideEntry(path: "/tmp", score: 25.0)])
     }
 }

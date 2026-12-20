@@ -526,6 +526,90 @@ struct TinycastIndexReaderTests {
         #expect(store.snapshot().index.isEmpty)
     }
 
+    @Test("TinycastIndexStore watcher recovers automatically when FileIndex directory is deleted and recreated (P1-2)")
+    func watcherRecoversAfterDirectoryDeleteAndRecreate() async throws {
+        let rootTmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-tc-recreate-\(UUID().uuidString)", isDirectory: true)
+        let fileIndexDir = rootTmp.appendingPathComponent("FileIndex", isDirectory: true)
+        let indexURL = fileIndexDir.appendingPathComponent("index.bin")
+        try FileManager.default.createDirectory(at: fileIndexDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootTmp) }
+
+        let v1 = buildIndexData(roots: [
+            SyntheticNode(name: "/Users/alice/One", isDir: true, children: [
+                SyntheticNode(name: "a.txt", isDir: false)
+            ])
+        ])
+        try v1.write(to: indexURL)
+
+        let store = TinycastIndexStore(
+            indexPath: indexURL.path,
+            enabled: true,
+            homeDirectory: "/Users/alice",
+            minStatInterval: 0
+        )
+        #expect(store.refreshIfNeeded().directoryCount == 1)
+
+        final class StatusBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var latest: TinycastIndexStatus?
+            func set(_ s: TinycastIndexStatus) { lock.withLock { latest = s } }
+            func get() -> TinycastIndexStatus? { lock.withLock { latest } }
+        }
+        let box = StatusBox()
+        store.startWatching(debounceSeconds: 0.08) { status in
+            box.set(status)
+        }
+        defer { store.stopWatching() }
+
+        try await Task.sleep(for: .milliseconds(80))
+
+        // Delete the entire FileIndex/ directory and recreate it (brand new inode!) with updated index.bin
+        try FileManager.default.removeItem(at: fileIndexDir)
+        try FileManager.default.createDirectory(at: fileIndexDir, withIntermediateDirectories: true)
+        let v2 = buildIndexData(roots: [
+            SyntheticNode(name: "/Users/alice/One", isDir: true, children: [
+                SyntheticNode(name: "Two", isDir: true),
+                SyntheticNode(name: "a.txt", isDir: false),
+                SyntheticNode(name: "b.txt", isDir: false)
+            ])
+        ])
+        try v2.write(to: indexURL)
+
+        // Watcher must detect the vnode delete/recreate, re-attach to the new inode, and reload v2
+        for _ in 0..<30 {
+            if let s = box.get(), s.directoryCount == 2, s.fileCount == 2 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(store.snapshot().index.directories.count == 2)
+        #expect(store.snapshot().index.files.count == 2)
+
+        // Verify the re-attached watcher continues observing subsequent updates in the recreated directory
+        let v3 = buildIndexData(roots: [
+            SyntheticNode(name: "/Users/alice/One", isDir: true, children: [
+                SyntheticNode(name: "Two", isDir: true),
+                SyntheticNode(name: "Three", isDir: true),
+                SyntheticNode(name: "a.txt", isDir: false),
+                SyntheticNode(name: "b.txt", isDir: false),
+                SyntheticNode(name: "c.txt", isDir: false)
+            ])
+        ])
+        let staged = fileIndexDir.appendingPathComponent("index.bin.tmp")
+        try v3.write(to: staged)
+        _ = try FileManager.default.replaceItemAt(indexURL, withItemAt: staged)
+
+        for _ in 0..<30 {
+            if let s = box.get(), s.directoryCount == 3, s.fileCount == 3 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(store.snapshot().index.directories.count == 3)
+        #expect(store.snapshot().index.files.count == 3)
+    }
+
     @Test("Reads local machine Tinycast index.bin with both folders and files when present")
     func readsLocalTinycastIndexIfPresent() throws {
         let defaultPath = JumpBarConfig.defaultTinycastIndexPath
