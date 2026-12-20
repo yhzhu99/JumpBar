@@ -52,7 +52,9 @@ echo "Signing $APP_BUNDLE with identity: $SIGN_IDENTITY"
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
     codesign --force --deep --sign - "$APP_BUNDLE"
 else
-    codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    codesign --force --deep --options runtime \
+        --entitlements "$ROOT_DIR/Resources/JumpBar.entitlements" \
+        --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 fi
 
 codesign --verify --deep --strict "$APP_BUNDLE"
