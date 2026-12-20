@@ -374,4 +374,47 @@ struct DirectoryRankerTests {
         ).flatMap(\.items)
         #expect(safeUnicodeRes.isEmpty)
     }
+
+    @Test("Promotes Tinycast directory symlinks indexed as files to isDirectory == true and deduplicates canonical targets")
+    func promotesDirectorySymlinksInTinycastHits() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-dirsym-\(UUID().uuidString)", isDirectory: true)
+        let realTarget = tmpDir.appendingPathComponent("real-workstation", isDirectory: true)
+        let parentDir = tmpDir.appendingPathComponent("projects", isDirectory: true)
+        let symLink = parentDir.appendingPathComponent("workstation", isDirectory: false)
+        try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symLink, withDestinationURL: realTarget)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Case 1: Only the symlink (indexed as file in Tinycast index.bin) exists in snapshot -> promoted to folder!
+        let snap1 = makeSnapshot(
+            home: "/Users/alice",
+            dirs: [parentDir.path],
+            files: [(0, "workstation")]
+        )
+        let results1 = DirectoryRanker.rank(
+            context: RankingContext(query: "workstation", tinycastIndex: snap1, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        let hit = try #require(results1.first { $0.name == "workstation" })
+        #expect(hit.isDirectory == true)
+        #expect(hit.canonicalPath == PathUtilities.canonicalPath(realTarget.path))
+
+        // Case 2: Both real target directory AND symlink-indexed-as-file exist -> deduplicated to 1 directory hit!
+        let realTargetCanon = PathUtilities.canonicalPath(realTarget.path)
+        let dirReal = IndexedDirectory(path: realTarget.path, canonicalPath: realTargetCanon, homeDirectory: "/Users/alice")
+        let dirParent = IndexedDirectory(path: parentDir.path, canonicalPath: PathUtilities.canonicalPath(parentDir.path), homeDirectory: "/Users/alice")
+        let arena = Array("workstation".utf8)
+        let snap2 = TinycastIndexSnapshot(
+            directories: [dirReal, dirParent],
+            files: [IndexedFile(parentDirIndex: 1, name: "workstation", lowerNameOffset: 0, lowerNameLength: Int32(arena.count))],
+            fileLowerNameArena: arena
+        )
+        let results2 = DirectoryRanker.rank(
+            context: RankingContext(query: "workstation", tinycastIndex: snap2, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        let matchingCanon = results2.filter { $0.canonicalPath == realTargetCanon }
+        #expect(matchingCanon.count == 1)
+        #expect(matchingCanon.first?.isDirectory == true)
+    }
 }

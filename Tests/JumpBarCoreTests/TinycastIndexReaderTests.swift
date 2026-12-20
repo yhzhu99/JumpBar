@@ -413,12 +413,104 @@ struct TinycastIndexReaderTests {
         #expect(store.snapshot().index.isEmpty)
     }
 
+    @Test("TinycastIndexStore preserves last known-good cache on transient corrupt writes and reloads on atomic rename via watcher")
+    func storePreservesCacheOnTransientErrorAndWatchesAtomicRename() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-tc-resilient-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let indexURL = tmpDir.appendingPathComponent("index.bin")
+        let valid1 = buildIndexData(roots: [
+            SyntheticNode(name: "/Users/alice/Work", isDir: true, children: [
+                SyntheticNode(name: "Docs", isDir: true),
+                SyntheticNode(name: "paper.pdf", isDir: false)
+            ])
+        ])
+        try valid1.write(to: indexURL)
+
+        let store = TinycastIndexStore(
+            indexPath: indexURL.path,
+            enabled: true,
+            homeDirectory: "/Users/alice",
+            minStatInterval: 0
+        )
+
+        let s1 = store.refreshIfNeeded()
+        #expect(s1.isConnected)
+        #expect(store.snapshot().index.directories.count == 2)
+        #expect(store.snapshot().index.files.count == 1)
+
+        // Overwrite with corrupt bytes (simulating transient mid-write tear): cache MUST be preserved!
+        try Data("CORRUPT".utf8).write(to: indexURL)
+        let sCorrupt1 = store.refreshIfNeeded(force: true)
+        #expect(sCorrupt1.isConnected) // transient error #1 keeps status calm and preserves cache
+        #expect(store.snapshot().index.directories.count == 2)
+        #expect(store.snapshot().index.files.count == 1)
+
+        // Sustained corrupt reads (3rd failure) surface .incompatible while STILL preserving searchable cache
+        _ = store.refreshIfNeeded(force: true)
+        let sCorrupt3 = store.refreshIfNeeded(force: true)
+        if case .incompatible = sCorrupt3 {
+            // expected
+        } else {
+            Issue.record("Expected sustained corrupt index to report .incompatible, got \(sCorrupt3)")
+        }
+        #expect(store.snapshot().index.directories.count == 2)
+
+        // Start FileIndex directory watcher and atomically replace index.bin with a newer valid index
+        final class WatchBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var latestStatus: TinycastIndexStatus?
+            func set(_ status: TinycastIndexStatus) { lock.withLock { latestStatus = status } }
+            func get() -> TinycastIndexStatus? { lock.withLock { latestStatus } }
+        }
+        let watchBox = WatchBox()
+        store.startWatching(debounceSeconds: 0.08) { status in
+            watchBox.set(status)
+        }
+        defer { store.stopWatching() }
+
+        try await Task.sleep(for: .milliseconds(80))
+
+        let valid2 = buildIndexData(roots: [
+            SyntheticNode(name: "/Users/alice/Work", isDir: true, children: [
+                SyntheticNode(name: "Docs", isDir: true),
+                SyntheticNode(name: "Slides", isDir: true),
+                SyntheticNode(name: "paper.pdf", isDir: false),
+                SyntheticNode(name: "deck.key", isDir: false)
+            ])
+        ])
+        let stagedURL = tmpDir.appendingPathComponent("index.bin.tmp")
+        try valid2.write(to: stagedURL)
+        _ = try FileManager.default.replaceItemAt(indexURL, withItemAt: stagedURL)
+
+        // Wait up to 1.5s for DispatchSource directory watcher to trigger reload
+        for _ in 0..<30 {
+            if let status = watchBox.get(), status.directoryCount == 3, status.fileCount == 2 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let watchedSnap = store.snapshot()
+        #expect(watchedSnap.status.isConnected)
+        #expect(watchedSnap.index.directories.count == 3)
+        #expect(watchedSnap.index.files.count == 2)
+
+        // Genuine deletion transitions cleanly to .notFound
+        try FileManager.default.removeItem(at: indexURL)
+        let sDeleted = store.refreshIfNeeded(force: true)
+        #expect(sDeleted == .notFound(expectedPath: indexURL.path))
+        #expect(store.snapshot().index.isEmpty)
+    }
+
     @Test("Reads local machine Tinycast index.bin with both folders and files when present")
     func readsLocalTinycastIndexIfPresent() throws {
         let defaultPath = JumpBarConfig.defaultTinycastIndexPath
         guard FileManager.default.fileExists(atPath: defaultPath) else { return }
 
-        let data = try Data(contentsOf: URL(fileURLWithPath: defaultPath), options: [.mappedIfSafe])
+        let data = try Data(contentsOf: URL(fileURLWithPath: defaultPath))
         let parsed = try TinycastIndexReader.parseIndex(from: data)
         #expect(parsed.header.version == 2)
         #expect(parsed.directories.count == parsed.header.directoryCount)

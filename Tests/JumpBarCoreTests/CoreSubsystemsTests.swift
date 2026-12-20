@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import Testing
 @testable import JumpBarCore
@@ -282,5 +283,228 @@ struct CoreSubsystemsTests {
         #expect(unpinned == false)
         #expect(!store2.isFavorite(path: "/tmp"))
         store2.flushPendingWrites()
+    }
+
+    @Test("PathUtilities 3-state probe distinguishes exists, symlink-to-dir, type mismatch, notFound, EACCES, and trailing spaces")
+    func pathProbeThreeStateAndTrailingSpaces() throws {
+        let home = "/Users/alice"
+        // Trailing and leading spaces in real filenames/folders are preserved while newlines are trimmed.
+        #expect(PathUtilities.normalizePath("/tmp/folder with space \n", homeDirectory: home) == "/tmp/folder with space ")
+        #expect(PathUtilities.normalizePath("~/ spaced /\r\n", homeDirectory: home) == "/Users/alice/ spaced ")
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-probe-\(UUID().uuidString)", isDirectory: true)
+        let realDir = tmpDir.appendingPathComponent("RealDir", isDirectory: true)
+        let trailingSpaceDir = tmpDir.appendingPathComponent("Trailing ", isDirectory: true)
+        let regularFile = tmpDir.appendingPathComponent("note.txt", isDirectory: false)
+        let dirSymlink = tmpDir.appendingPathComponent("LinkToRealDir", isDirectory: false)
+        let brokenSymlink = tmpDir.appendingPathComponent("BrokenLink", isDirectory: false)
+        let lockedDir = tmpDir.appendingPathComponent("LockedDir", isDirectory: true)
+        let lockedChild = lockedDir.appendingPathComponent("secret.txt", isDirectory: false)
+
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: trailingSpaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        try Data("hello".utf8).write(to: regularFile)
+        try Data("secret".utf8).write(to: lockedChild)
+        try FileManager.default.createSymbolicLink(at: dirSymlink, withDestinationURL: realDir)
+        try FileManager.default.createSymbolicLink(
+            at: brokenSymlink,
+            withDestinationURL: tmpDir.appendingPathComponent("DoesNotExistTarget")
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedDir.path)
+
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path)
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+
+        // Confirmed existing directory, trailing-space directory, symlink-to-directory, and file
+        #expect(PathUtilities.probePath(realDir.path, requireDirectory: true) == .exists(isDirectory: true))
+        #expect(PathUtilities.probePath(trailingSpaceDir.path, requireDirectory: true) == .exists(isDirectory: true))
+        #expect(PathUtilities.probePath(dirSymlink.path, requireDirectory: true) == .exists(isDirectory: true))
+        #expect(PathUtilities.probePath(dirSymlink.path, requireDirectory: false) == .exists(isDirectory: true))
+        #expect(PathUtilities.isSymlinkToDirectory(dirSymlink.path) == true)
+        #expect(PathUtilities.isSymlinkToDirectory(regularFile.path) == false)
+        #expect(PathUtilities.probePath(regularFile.path, requireDirectory: false) == .exists(isDirectory: false))
+
+        // Confirmed missing: nonexistent path, unmounted volume, broken symlink, regular file when requireDirectory == true
+        #expect(PathUtilities.probePath(regularFile.path, requireDirectory: true) == .notFound)
+        #expect(PathUtilities.probePath(brokenSymlink.path, requireDirectory: false) == .notFound)
+        #expect(PathUtilities.probePath(tmpDir.appendingPathComponent("missing.pdf").path) == .notFound)
+        #expect(PathUtilities.probePath("/Volumes/JumpBarNonExistentVolume_XYZ/nested") == .notFound)
+
+        // Permission-denied child returns .indeterminate(.permissionDenied) when running non-root
+        if geteuid() != 0 {
+            #expect(PathUtilities.probePath(lockedChild.path, requireDirectory: false) == .indeterminate(.permissionDenied))
+        }
+
+        // TCC protected user directory helper
+        #expect(PathUtilities.isTCCProtectedUserPath("/Users/alice/Desktop/a.pdf", homeDirectory: home))
+        #expect(PathUtilities.isTCCProtectedUserPath("/Users/alice/Documents", homeDirectory: home))
+        #expect(PathUtilities.isTCCProtectedUserPath("/Users/alice/Downloads/x", homeDirectory: home))
+        #expect(PathUtilities.isTCCProtectedUserPath("/Users/alice/Library/CloudStorage/Dropbox/f", homeDirectory: home))
+        #expect(!PathUtilities.isTCCProtectedUserPath("/Volumes/SSD/projects/yhzhu99/workstation", homeDirectory: home))
+    }
+
+    @Test("PathInjector & AccessibilityMonitor helpers cover localized GoToSheet, Shift/Fn modifiers, absorption, dialog identity, and hysteresis")
+    func injectorAndMonitorHelpers() {
+        // 1. Localized GoToWindow detection
+        for title in ["Go to Folder", "Go to the Folder", "前往文件夹", "前往檔案夾", "フォルダへ移動"] {
+            #expect(DialogHeuristics.isGoToSheet(identifier: "", title: title) == true)
+        }
+        #expect(DialogHeuristics.isGoToSheet(identifier: "", title: "Open") == false)
+
+        // 2. Physical modifier mask includes Shift and Fn alongside Control/Option/Command
+        #expect(DialogHeuristics.arePhysicalModifiersClear([]) == true)
+        #expect(DialogHeuristics.arePhysicalModifiersClear([.maskShift]) == false)
+        #expect(DialogHeuristics.arePhysicalModifiersClear([.maskSecondaryFn]) == false)
+        #expect(DialogHeuristics.arePhysicalModifiersClear([.maskCommand]) == false)
+        #expect(DialogHeuristics.arePhysicalModifiersClear([.maskControl]) == false)
+        #expect(DialogHeuristics.arePhysicalModifiersClear([.maskAlternate]) == false)
+
+        // 3. PathTextField absorption checks exact/normalized path rather than arbitrary "/"
+        #expect(DialogHeuristics.didPathFieldAbsorb(fieldValue: "/Volumes/SSD/projects/JumpBar", expectedPath: "/Volumes/SSD/projects/JumpBar/") == true)
+        #expect(DialogHeuristics.didPathFieldAbsorb(fieldValue: "/tmp/folder ", expectedPath: "/tmp/folder ") == true)
+        #expect(DialogHeuristics.didPathFieldAbsorb(fieldValue: "/Users/alice/old", expectedPath: "/Volumes/SSD/projects/JumpBar") == false)
+        #expect(DialogHeuristics.didPathFieldAbsorb(fieldValue: "/", expectedPath: "/tmp") == false)
+        #expect(DialogHeuristics.didPathFieldAbsorb(fieldValue: nil, expectedPath: "/tmp") == false)
+
+        // 4. ActiveDialogSnapshot carries dialogElementPID & distinguishes separate dialogs in same host app
+        let dialogA1 = ActiveDialogSnapshot(
+            hostPID: 1557,
+            dialogElementPID: 16152,
+            windowIdentity: "pid:16152:win:40210",
+            hostBundleIdentifier: "com.tencent.xinWeChat",
+            hostAppName: "WeChat",
+            dialogKind: .openPanel,
+            isSheet: false,
+            cocoaFrame: CGRect(x: 100, y: 100, width: 800, height: 480)
+        )
+        let dialogA1Moved = ActiveDialogSnapshot(
+            hostPID: 1557,
+            dialogElementPID: 16152,
+            windowIdentity: "pid:16152:win:40210",
+            hostBundleIdentifier: "com.tencent.xinWeChat",
+            hostAppName: "WeChat",
+            dialogKind: .openPanel,
+            isSheet: false,
+            cocoaFrame: CGRect(x: 140, y: 120, width: 800, height: 480)
+        )
+        let dialogA2 = ActiveDialogSnapshot(
+            hostPID: 1557,
+            dialogElementPID: 16152,
+            windowIdentity: "pid:16152:win:40999",
+            hostBundleIdentifier: "com.tencent.xinWeChat",
+            hostAppName: "WeChat",
+            dialogKind: .openPanel,
+            isSheet: false,
+            cocoaFrame: CGRect(x: 100, y: 100, width: 800, height: 480)
+        )
+        #expect(dialogA1.dialogElementPID == 16152)
+        #expect(dialogA1.representsSameDialog(as: dialogA1Moved) == true)
+        #expect(dialogA1.representsSameDialog(as: dialogA2) == false)
+
+        // 5. Consecutive-miss hysteresis holds through a single transient miss and pauses during jumps
+        var hysteresis = DialogPresenceHysteresis(missThreshold: 2, gracePeriod: 0.40)
+        let t0 = Date(timeIntervalSince1970: 1_000.0)
+        #expect(hysteresis.recordMiss(now: t0, isJumpInProgress: true) == false)
+        #expect(hysteresis.consecutiveMisses == 0)
+        #expect(hysteresis.recordMiss(now: t0, isJumpInProgress: false) == false)
+        #expect(hysteresis.consecutiveMisses == 1)
+        #expect(hysteresis.recordMiss(now: t0.addingTimeInterval(0.20), isJumpInProgress: false) == true)
+        hysteresis.reset()
+        #expect(hysteresis.consecutiveMisses == 0)
+    }
+
+    @Test("ConfigStore backs up corrupt config.json before resetting and prunes dead history without touching Favorites")
+    func configStoreCorruptBackupAndHistoryPruning() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-corrupt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let url = tmpDir.appendingPathComponent("config.json")
+        let corruptPayload = Data("{ this is not valid json !!!".utf8)
+        try corruptPayload.write(to: url)
+
+        let store = ConfigStore(configURL: url, resolveBookmarks: false)
+        #expect(store.config.favorites.isEmpty)
+
+        // Verify .corrupt.<timestamp>.bak backup was created with the exact raw bytes
+        let contents = try FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil)
+        let backup = try #require(contents.first { $0.lastPathComponent.hasPrefix("config.json.corrupt.") && $0.lastPathComponent.hasSuffix(".bak") })
+        let backedUpBytes = try Data(contentsOf: backup)
+        #expect(backedUpBytes == corruptPayload)
+
+        // Verify prunePathFromHistory removes from global/perApp/recentFinder but preserves Favorites
+        let deadPath = "/tmp/jumpbar-deleted-\(UUID().uuidString)"
+        let livePath = "/tmp"
+        _ = store.toggleFavorite(path: deadPath, createBookmark: false)
+        store.recordJump(path: deadPath, appBundleIdentifier: "com.apple.TextEdit")
+        store.recordJump(path: livePath, appBundleIdentifier: "com.apple.TextEdit")
+        store.recordObservedFinderFolders([deadPath, livePath])
+
+        let removed = store.prunePathFromHistory(deadPath)
+        #expect(removed == 3)
+        #expect(store.config.globalHistory.map(\.path) == [livePath])
+        #expect(store.config.perAppHistory["com.apple.TextEdit"]?.map(\.path) == [livePath])
+        #expect(store.config.recentFinderHistory.map(\.path) == [livePath])
+        // Favorites must never be auto-deleted
+        #expect(store.config.favorites.map(\.path) == [deadPath])
+        store.flushPendingWrites()
+    }
+
+    @Test("ZoxideLoader recovers from negative binary cache, preserves cache on failure, preserves trailing spaces, and resolves DB fallback")
+    func zoxideResilienceAndRecovery() async throws {
+        // 1. Trailing space preservation in parseOutput
+        let parsed = ZoxideLoader.parseOutput("  14.2 /tmp/dir with trailing \n")
+        #expect(parsed == [ZoxideEntry(path: "/tmp/dir with trailing ", score: 14.2)])
+
+        // 2. Fallback DB directory discovery under minimal Login Item environment
+        let fakeHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-zo-home-\(UUID().uuidString)", isDirectory: true)
+        let xdgZoDir = fakeHome.appendingPathComponent(".local/share/zoxide", isDirectory: true)
+        try FileManager.default.createDirectory(at: xdgZoDir, withIntermediateDirectories: true)
+        try Data("12.0 /tmp\n".utf8).write(to: xdgZoDir.appendingPathComponent("db.txt"))
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+
+        #expect(
+            ZoxideLoader.resolveFallbackDataDirectory(environment: [:], homeDirectory: fakeHome.path) == xdgZoDir.path
+        )
+        #expect(
+            ZoxideLoader.resolveFallbackDataDirectory(environment: ["_ZO_DATA_DIR": "/custom"], homeDirectory: fakeHome.path) == nil
+        )
+
+        // 3. Negative-cache recovery + cache preservation on non-zero exit
+        let binDir = fakeHome.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let fakeBin = binDir.appendingPathComponent("zoxide")
+
+        let loader = ZoxideLoader(
+            cacheTTL: 0,
+            binaryRecheckInterval: 60.0,
+            candidateBinaryPaths: [fakeBin.path],
+            homeDirectory: fakeHome.path
+        )
+
+        // Initially absent -> nil
+        #expect(loader.locateBinary() == nil)
+
+        // Install executable script -> forceRefresh immediately discovers it (no permanent negative cache!)
+        let goodScript = "#!/bin/sh\necho '  25.0 /tmp'\n"
+        try Data(goodScript.utf8).write(to: fakeBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+
+        #expect(loader.locateBinary(forceRefresh: true) == fakeBin.path)
+        let loaded = await loader.loadEntries(forceRefresh: true)
+        #expect(loaded == [ZoxideEntry(path: "/tmp", score: 25.0)])
+
+        // Transient non-zero exit must preserve cached entries instead of wiping to []
+        let failingScript = "#!/bin/sh\nexit 1\n"
+        try Data(failingScript.utf8).write(to: fakeBin)
+        let afterFail = await loader.loadEntries(forceRefresh: true)
+        #expect(afterFail == [ZoxideEntry(path: "/tmp", score: 25.0)])
+        #expect(loader.cachedSnapshot() == [ZoxideEntry(path: "/tmp", score: 25.0)])
     }
 }
