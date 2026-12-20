@@ -208,13 +208,11 @@ final class FinderBridge: @unchecked Sendable {
 
                 let finishLock = NSLock()
                 var finished = false
-                func complete(_ result: [String]?) {
-                    finishLock.lock()
-                    let shouldResume = !finished
-                    finished = true
-                    finishLock.unlock()
-                    if shouldResume {
-                        continuation.resume(returning: result)
+                func claimCompletion() -> Bool {
+                    finishLock.withLock {
+                        if finished { return false }
+                        finished = true
+                        return true
                     }
                 }
 
@@ -224,9 +222,12 @@ final class FinderBridge: @unchecked Sendable {
                     let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
                     timer.schedule(deadline: .now() + timeoutSeconds)
                     timer.setEventHandler {
+                        guard claimCompletion() else { return }
                         JumpBarLog.finder.warning(
                             "Finder osascript timed out after \(timeoutSeconds, format: .fixed(precision: 2))s (pid=\(pid, privacy: .public))"
                         )
+                        // Terminating (and SIGKILLing if stuck) closes the child's pipe write ends so
+                        // reader threads unwind cleanly on EOF without cross-thread FileHandle.close().
                         if process.isRunning {
                             process.terminate()
                             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
@@ -235,9 +236,7 @@ final class FinderBridge: @unchecked Sendable {
                                 }
                             }
                         }
-                        try? stdoutPipe.fileHandleForReading.close()
-                        try? stderrPipe.fileHandleForReading.close()
-                        complete(nil)
+                        continuation.resume(returning: nil)
                     }
                     timer.resume()
 
@@ -255,6 +254,8 @@ final class FinderBridge: @unchecked Sendable {
                     timer.cancel()
                     _ = errGroup.wait(timeout: .now() + 0.1)
 
+                    guard claimCompletion() else { return }
+
                     guard process.terminationStatus == 0,
                           let output = String(data: data, encoding: .utf8) else {
                         let errSnippet = String(data: errBox.get().prefix(256), encoding: .utf8)?
@@ -262,7 +263,7 @@ final class FinderBridge: @unchecked Sendable {
                         JumpBarLog.finder.warning(
                             "Finder osascript exited with status \(process.terminationStatus, privacy: .public) (stderr: \(errSnippet, privacy: .public))"
                         )
-                        complete(nil)
+                        continuation.resume(returning: nil)
                         return
                     }
 
@@ -276,10 +277,12 @@ final class FinderBridge: @unchecked Sendable {
                             results.append(normalized)
                         }
                     }
-                    complete(results)
+                    continuation.resume(returning: results)
                 } catch {
-                    JumpBarLog.finder.warning("Failed to run Finder osascript: \(error.localizedDescription, privacy: .public)")
-                    complete(nil)
+                    if claimCompletion() {
+                        JumpBarLog.finder.warning("Failed to run Finder osascript: \(error.localizedDescription, privacy: .public)")
+                        continuation.resume(returning: nil)
+                    }
                 }
             }
         }

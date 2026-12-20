@@ -342,6 +342,7 @@ public enum DirectoryRanker {
                 rawQuery: query,
                 normalizedPath: direct.path,
                 existsAsDirectory: direct.existsAsDirectory,
+                homeDirectory: context.homeDirectory,
                 fileManager: fileManager
             )
         }
@@ -988,6 +989,7 @@ public enum DirectoryRanker {
         rawQuery: String,
         normalizedPath: String,
         existsAsDirectory: Bool,
+        homeDirectory: String,
         fileManager: FileManager
     ) -> [(path: String, isDirectory: Bool)] {
         let trimmed = rawQuery.trimmingCharacters(in: .newlines)
@@ -1002,6 +1004,13 @@ public enum DirectoryRanker {
             guard !parent.isEmpty else { return [] }
             listDir = parent
             prefixFilter = (normalizedPath as NSString).lastPathComponent.lowercased()
+        }
+
+        // Never enumerate TCC-protected user directories (`~/Desktop`, `~/Documents`, `~/Downloads`,
+        // `~/Library/CloudStorage`) mid-typing so ungranted builds never pop blocking TCC modals.
+        // Tinycast's in-memory index still surfaces matching entries inside these directories.
+        guard !PathUtilities.isTCCProtectedUserPath(listDir, homeDirectory: homeDirectory) else {
+            return []
         }
 
         let url = URL(fileURLWithPath: listDir)

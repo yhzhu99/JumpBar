@@ -502,6 +502,7 @@ public final class TinycastIndexStore: @unchecked Sendable {
     private var watchOnReload: (@Sendable (TinycastIndexStatus) -> Void)?
     private var dirWatcher: DispatchSourceFileSystemObject?
     private var watchedDirectoryPath: String?
+    private var watchedDirectoryFD: Int32 = -1
     private var watchDebounceWork: DispatchWorkItem?
 
     public init(
@@ -758,7 +759,7 @@ public final class TinycastIndexStore: @unchecked Sendable {
                 )
                 let committed = commitSuccess(index: parsed.index, fingerprint: currentFingerprint, status: status)
                 watchQueue.async { [weak self] in
-                    guard let self, self.isWatching, self.dirWatcher == nil else { return }
+                    guard let self, self.isWatching else { return }
                     self.reconcileDirectoryWatcherOnWatchQueue()
                 }
                 return committed
@@ -791,8 +792,16 @@ public final class TinycastIndexStore: @unchecked Sendable {
         }
 
         let dirPath = URL(fileURLWithPath: currentIndexPath).deletingLastPathComponent().path
-        if dirWatcher != nil && watchedDirectoryPath == dirPath {
-            return
+        if dirWatcher != nil && watchedDirectoryPath == dirPath && watchedDirectoryFD >= 0 {
+            var fdStat = stat()
+            var pathStat = stat()
+            if fstat(watchedDirectoryFD, &fdStat) == 0,
+               stat(dirPath, &pathStat) == 0,
+               fdStat.st_dev == pathStat.st_dev,
+               fdStat.st_ino == pathStat.st_ino {
+                return
+            }
+            JumpBarLog.tinycast.info("FileIndex directory inode changed; re-attaching watcher")
         }
 
         teardownDirectoryWatcherOnWatchQueue()
@@ -805,11 +814,18 @@ public final class TinycastIndexStore: @unchecked Sendable {
 
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
-            eventMask: [.write, .rename, .extend, .attrib],
+            eventMask: [.write, .rename, .extend, .attrib, .delete, .revoke],
             queue: watchQueue
         )
         source.setEventHandler { [weak self] in
-            self?.scheduleWatchReloadOnWatchQueue()
+            guard let self, let flags = self.dirWatcher?.data else { return }
+            if !flags.isDisjoint(with: [.delete, .rename, .revoke]) {
+                JumpBarLog.tinycast.info("FileIndex directory vnode replaced/deleted; scheduling watcher re-attach")
+                self.teardownDirectoryWatcherOnWatchQueue()
+                self.scheduleWatchReloadOnWatchQueue(reattachWatcher: true)
+            } else {
+                self.scheduleWatchReloadOnWatchQueue(reattachWatcher: false)
+            }
         }
         source.setCancelHandler {
             close(fd)
@@ -818,6 +834,7 @@ public final class TinycastIndexStore: @unchecked Sendable {
 
         self.dirWatcher = source
         self.watchedDirectoryPath = dirPath
+        self.watchedDirectoryFD = fd
         JumpBarLog.tinycast.debug("Started FileIndex directory watcher")
     }
 
@@ -829,12 +846,16 @@ public final class TinycastIndexStore: @unchecked Sendable {
             dirWatcher = nil
         }
         watchedDirectoryPath = nil
+        watchedDirectoryFD = -1
     }
 
-    private func scheduleWatchReloadOnWatchQueue() {
+    private func scheduleWatchReloadOnWatchQueue(reattachWatcher: Bool) {
         watchDebounceWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isWatching else { return }
+            if reattachWatcher || self.dirWatcher == nil {
+                self.reconcileDirectoryWatcherOnWatchQueue()
+            }
             let callback = self.watchOnReload
             let result = self.refreshInternal(forceParse: false, bypassStatThrottle: true)
             if result.changed, let callback {

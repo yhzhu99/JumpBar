@@ -196,13 +196,11 @@ public final class ZoxideLoader: @unchecked Sendable {
 
                 let finishLock = NSLock()
                 var finished = false
-                func complete(_ result: [ZoxideEntry]?) {
-                    finishLock.lock()
-                    let shouldResume = !finished
-                    finished = true
-                    finishLock.unlock()
-                    if shouldResume {
-                        continuation.resume(returning: result)
+                func claimCompletion() -> Bool {
+                    finishLock.withLock {
+                        if finished { return false }
+                        finished = true
+                        return true
                     }
                 }
 
@@ -212,7 +210,10 @@ public final class ZoxideLoader: @unchecked Sendable {
                     let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
                     timer.schedule(deadline: .now() + timeoutSeconds)
                     timer.setEventHandler {
+                        guard claimCompletion() else { return }
                         JumpBarLog.zoxide.warning("zoxide query timed out after \(timeoutSeconds, format: .fixed(precision: 2))s (pid=\(pid, privacy: .public))")
+                        // Terminating (and SIGKILLing if stuck) closes the child's pipe write ends so
+                        // reader threads unwind cleanly on EOF without cross-thread FileHandle.close().
                         if process.isRunning {
                             process.terminate()
                             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
@@ -221,9 +222,7 @@ public final class ZoxideLoader: @unchecked Sendable {
                                 }
                             }
                         }
-                        try? stdoutPipe.fileHandleForReading.close()
-                        try? stderrPipe.fileHandleForReading.close()
-                        complete(nil)
+                        continuation.resume(returning: nil)
                     }
                     timer.resume()
 
@@ -240,6 +239,8 @@ public final class ZoxideLoader: @unchecked Sendable {
                     process.waitUntilExit()
                     timer.cancel()
                     _ = errGroup.wait(timeout: .now() + 0.1)
+
+                    guard claimCompletion() else { return }
                     let errData = errBox.get()
 
                     guard process.terminationStatus == 0,
@@ -249,13 +250,15 @@ public final class ZoxideLoader: @unchecked Sendable {
                         JumpBarLog.zoxide.warning(
                             "zoxide exited with status \(process.terminationStatus, privacy: .public) (stderr: \(errSnippet, privacy: .public))"
                         )
-                        complete(nil)
+                        continuation.resume(returning: nil)
                         return
                     }
-                    complete(Self.parseOutput(text))
+                    continuation.resume(returning: Self.parseOutput(text))
                 } catch {
-                    JumpBarLog.zoxide.warning("Failed to run zoxide: \(error.localizedDescription, privacy: .public)")
-                    complete(nil)
+                    if claimCompletion() {
+                        JumpBarLog.zoxide.warning("Failed to run zoxide: \(error.localizedDescription, privacy: .public)")
+                        continuation.resume(returning: nil)
+                    }
                 }
             }
         }
