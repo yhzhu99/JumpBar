@@ -66,12 +66,12 @@ final class FinderBridge: @unchecked Sendable {
     }
 
     /// Fetches open Finder windows (frontmost first, deduplicated, safe against virtual/network targets)
-    /// off the main thread with a bounded timeout.
+    /// off the main thread with a bounded timeout. Strictly requires `.granted` Automation permission so
+    /// opening a file dialog never triggers an unsolicited macOS permission prompt (P1-7).
     @discardableResult
     func fetchOpenWindows(forceRefresh: Bool = false, timeoutSeconds: TimeInterval = 1.4) async -> [String] {
-        // Avoid triggering a permission dialog silently unless already granted or explicitly requested.
         let perm = Self.checkAutomationPermission(askUserIfNeeded: false)
-        if perm == .denied || perm == .finderNotRunning {
+        guard perm == .granted else {
             lock.withLock {
                 cachedWindows = []
             }
@@ -165,19 +165,19 @@ final class FinderBridge: @unchecked Sendable {
                     continuation.resume(returning: result)
                 }
 
-                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler {
-                    if process.isRunning {
-                        process.terminate()
-                    }
-                    complete([])
-                }
-                timer.resume()
-
                 do {
                     try process.run()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                    timer.schedule(deadline: .now() + timeoutSeconds)
+                    timer.setEventHandler {
+                        if process.isRunning {
+                            process.terminate()
+                        }
+                        complete([])
+                    }
+                    timer.resume()
+
+                    let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
                     process.waitUntilExit()
                     timer.cancel()
                     guard process.terminationStatus == 0,
@@ -198,7 +198,6 @@ final class FinderBridge: @unchecked Sendable {
                     }
                     complete(results)
                 } catch {
-                    timer.cancel()
                     complete([])
                 }
             }

@@ -15,7 +15,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let finderBridge = FinderBridge()
     private let pathInjector = PathInjector()
 
-    private lazy var statusBarController = StatusBarController()
+    private lazy var statusBarController = StatusBarController { [weak self] in
+        self?.tinycastStore.snapshot().status ?? .notFound(expectedPath: JumpBarConfig.defaultTinycastIndexPath)
+    }
     private lazy var hotkeyManager = HotkeyManager(
         primarySpec: configStore.config.primaryHotkey,
         searchSpec: configStore.config.searchHotkey
@@ -87,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyManager.shutdown()
         accessibilityMonitor.stop()
         panelController.shutdown()
+        configStore.flushPendingWrites()
     }
 
     // MARK: - Wiring
@@ -267,14 +270,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installGlobalMouseMonitor() {
         guard globalMouseMonitor == nil else { return }
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            // AppKit invokes global event monitors on the main thread; hit-test synchronously
+            // before any async hop so we never lose the race with `didActivateApplicationNotification` (P2-3).
+            let clickPoint = NSEvent.mouseLocation
+            let hitFinder = FinderBridge.isPointInsideFinderWindow(clickPoint)
+            MainActor.assumeIsolated {
                 guard let self,
                       self.configStore.config.clickBackgroundFinderToJump,
                       let dialog = self.activeDialog,
                       dialog.hostBundleIdentifier != "com.apple.finder" else { return }
 
-                let clickPoint = NSEvent.mouseLocation
-                if FinderBridge.isPointInsideFinderWindow(clickPoint) {
+                if hitFinder {
                     self.pendingBackgroundFinderClick = (dialog: dialog, clickedAt: Date())
                 } else {
                     self.pendingBackgroundFinderClick = nil

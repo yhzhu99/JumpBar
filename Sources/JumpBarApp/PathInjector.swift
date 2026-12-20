@@ -16,18 +16,23 @@ enum PathInjectionResult: Sendable {
 /// Bulletproof macOS Open/Save dialog path switcher.
 ///
 /// Empirically verified on macOS 27.2.1 (and macOS 14–26):
-/// 1. Validates directory availability (prevents hangs on disconnected external volumes).
+/// 1. Validates directory availability off the serial injection queue with a strict timeout so
+///    disconnected external/network volumes never wedge subsequent jumps.
 /// 2. Ensures the target host application is frontmost/key without touching `NSPasteboard`.
-/// 3. Posts `⇧⌘G` via `.cgSessionEventTap` so both in-process panels and XPC `openAndSavePanelService`
-///    sheets open the native `GoToWindow` sheet.
-/// 4. Polls boundedly (10ms intervals up to 650ms) via AX for `PathTextField` (with fallback to
-///    focused `AXTextField`/`AXComboBox` inside a newly opened Go-To sheet).
+/// 3. Waits boundedly for physical `Control`/`Option`/`Command` keys to release and uses
+///    `CGEventSource(stateID: .privateState)` so held hotkey modifiers never corrupt `⇧⌘G` or `Return`.
+/// 4. Polls boundedly (10ms intervals up to 650ms) via AX for `PathTextField` inside `GoToWindow`.
 /// 5. Sets the exact POSIX path via `AXUIElementSetAttributeValue(field, kAXValueAttribute, path)` —
 ///    never typing characters through IMEs (Rime/Pinyin/Japanese/Korean) and never modifying clipboard.
 /// 6. Waits for `GoToWindow` to absorb the path preview, posts a single `Return` via `.cgSessionEventTap`,
 ///    and verifies `GoToWindow` dismisses cleanly.
 final class PathInjector: @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "com.yhzhu99.JumpBar.PathInjector", qos: .userInteractive)
+    private let probeQueue = DispatchQueue(
+        label: "com.yhzhu99.JumpBar.PathProbe",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     /// Navigates the active file dialog belonging to `hostPID` directly to `targetPath`.
     func inject(path rawPath: String, hostPID: pid_t) async -> PathInjectionResult {
@@ -40,8 +45,9 @@ final class PathInjector: @unchecked Sendable {
             return .directoryUnavailable(rawPath)
         }
 
-        // Check volume/folder existence off main thread with non-blocking check.
-        let exists = await checkDirectoryExists(normalized)
+        // Check volume/folder existence on a concurrent queue with a bounded timeout so a
+        // stalled network share never wedges the serial `workQueue`.
+        let exists = await checkDirectoryExistsWithTimeout(normalized, timeoutSeconds: 0.35)
         guard exists else {
             return .directoryUnavailable(normalized)
         }
@@ -61,10 +67,41 @@ final class PathInjector: @unchecked Sendable {
         }
     }
 
-    private func checkDirectoryExists(_ path: String) async -> Bool {
+    private final class OnceContinuation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private let continuation: CheckedContinuation<Bool, Never>
+
+        init(_ continuation: CheckedContinuation<Bool, Never>) {
+            self.continuation = continuation
+        }
+
+        func resumeOnce(_ value: Bool) {
+            let shouldResume = lock.withLock {
+                if resumed { return false }
+                resumed = true
+                return true
+            }
+            if shouldResume {
+                continuation.resume(returning: value)
+            }
+        }
+    }
+
+    private func checkDirectoryExistsWithTimeout(_ path: String, timeoutSeconds: TimeInterval) async -> Bool {
         await withCheckedContinuation { continuation in
-            workQueue.async {
-                continuation.resume(returning: PathUtilities.directoryExists(path))
+            let once = OnceContinuation(continuation)
+            let timer = DispatchSource.makeTimerSource(queue: probeQueue)
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                once.resumeOnce(false)
+            }
+            timer.resume()
+
+            probeQueue.async {
+                let ok = PathUtilities.directoryExists(path)
+                timer.cancel()
+                once.resumeOnce(ok)
             }
         }
     }
@@ -78,7 +115,12 @@ final class PathInjector: @unchecked Sendable {
             Thread.sleep(forTimeInterval: 0.015)
         }
 
+        // 2. Bounded wait (~220ms max) for physical hotkey modifiers (Control/Option/Command)
+        // to release after ⌃G or ⌘1–⌘9 so physical key-up never merges with synthetic ⇧⌘G.
+        waitForPhysicalModifiersToClear(maxWaitSeconds: 0.22)
+
         let appElement = AXUIElementCreateApplication(hostPID)
+        AXUIElementSetMessagingTimeout(appElement, 0.25)
 
         // If GoToWindow is somehow already open, reuse it; otherwise trigger Shift+Cmd+G.
         var goToContext = findGoToSheetAndField(appElement: appElement)
@@ -100,7 +142,7 @@ final class PathInjector: @unchecked Sendable {
             return .goToSheetDidNotAppear
         }
 
-        // 2. Inject exact UTF-8/Unicode/CJK POSIX path via AX attribute (zero clipboard, zero IME).
+        // 3. Inject exact UTF-8/Unicode/CJK POSIX path via AX attribute (zero clipboard, zero IME).
         let setErr = AXUIElementSetAttributeValue(
             context.pathField,
             kAXValueAttribute as CFString,
@@ -110,7 +152,7 @@ final class PathInjector: @unchecked Sendable {
             return .failedToSetPath
         }
 
-        // 3. Wait for GoToWindow's preview label/table to absorb the new path (~20–120ms max).
+        // 4. Wait for GoToWindow's preview label/table to absorb the new path (~20–120ms max).
         if let goToSheet = context.goToSheet {
             for _ in 0..<20 {
                 Thread.sleep(forTimeInterval: 0.01)
@@ -121,11 +163,11 @@ final class PathInjector: @unchecked Sendable {
         }
         Thread.sleep(forTimeInterval: 0.035)
 
-        // 4. Confirm with a single Return key event routed through the session tap (reaches XPC panels too).
+        // 5. Confirm with a single private-state Return key event (immune to held physical modifiers).
         // Virtual key 36 = Return
         postKeyEvent(virtualKey: 36, flags: [])
 
-        // 5. Verify GoToWindow dismisses cleanly (never send a blind second Return that could click Open/Save!).
+        // 6. Verify GoToWindow dismisses cleanly (never send a blind second Return that could click Open/Save!).
         for _ in 0..<60 {
             Thread.sleep(forTimeInterval: 0.01)
             if findGoToSheetAndField(appElement: appElement) == nil {
@@ -147,6 +189,18 @@ final class PathInjector: @unchecked Sendable {
         return .confirmTimedOut
     }
 
+    private func waitForPhysicalModifiersToClear(maxWaitSeconds: TimeInterval) {
+        let conflictingMask: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
+        let steps = Int(maxWaitSeconds / 0.01)
+        for _ in 0..<steps {
+            let current = CGEventSource.flagsState(.hidSystemState)
+            if current.intersection(conflictingMask).isEmpty {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
+
     // MARK: - AX Go-To Sheet Lookup
 
     private struct GoToContext {
@@ -155,7 +209,6 @@ final class PathInjector: @unchecked Sendable {
     }
 
     private func findGoToSheetAndField(appElement: AXUIElement) -> GoToContext? {
-        // Primary search: scan host app windows for GoToWindow sheet + PathTextField.
         if let windows = axAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement] {
             for window in windows {
                 if let sheet = findGoToSheet(in: window, depth: 0) {
@@ -166,8 +219,8 @@ final class PathInjector: @unchecked Sendable {
             }
         }
 
-        // Secondary search: check system-wide focused UI element (handles out-of-process XPC sheets).
         let sysWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sysWide, 0.2)
         if let focusedRef = axAttribute(sysWide, kAXFocusedUIElementAttribute) {
             let focused = focusedRef as! AXUIElement
             let role = axString(focused, kAXRoleAttribute) ?? ""
@@ -256,7 +309,8 @@ final class PathInjector: @unchecked Sendable {
     }
 
     private func postKeyEvent(virtualKey: CGKeyCode, flags: CGEventFlags) {
-        let source = CGEventSource(stateID: .hidSystemState)
+        // `.privateState` isolates synthetic events from physical HID modifiers (P1-5).
+        let source = CGEventSource(stateID: .privateState)
         guard
             let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
             let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false)
