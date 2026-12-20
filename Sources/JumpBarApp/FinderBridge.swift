@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import JumpBarCore
 
@@ -13,7 +14,7 @@ enum FinderAutomationStatus: Equatable, Sendable {
     var label: String {
         switch self {
         case .granted: return "Granted"
-        case .notDetermined: return "Not Yet Requested"
+        case .notDetermined: return "Needs Approval"
         case .denied: return "Denied"
         case .finderNotRunning: return "Finder Not Running"
         }
@@ -21,18 +22,19 @@ enum FinderAutomationStatus: Equatable, Sendable {
 }
 
 /// Asynchronous, non-blocking Finder bridge that queries open Finder windows & tabs
-/// off the main thread with a strict timeout so slow network shares never hang the UI.
+/// off the main thread with strict timeout cleanup and last-good-snapshot preservation.
 final class FinderBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedWindows: [String] = []
     private var lastFetchDate: Date = .distantPast
+    private var lastAutomationStatus: FinderAutomationStatus = .notDetermined
     private let cacheTTL: TimeInterval
 
     init(cacheTTL: TimeInterval = 1.2) {
         self.cacheTTL = cacheTTL
     }
 
-    /// Checks Finder AppleEvents Automation permission without popping a system prompt unless `askUserIfNeeded` is true.
+    /// Synchronous AppleEvents permission check — call ONLY off `@MainActor`.
     static func checkAutomationPermission(askUserIfNeeded: Bool = false) -> FinderAutomationStatus {
         let descriptor = NSAppleEventDescriptor(bundleIdentifier: "com.apple.finder")
         guard let aeDesc = descriptor.aeDesc else {
@@ -50,31 +52,75 @@ final class FinderBridge: @unchecked Sendable {
         case OSStatus(errAEEventWouldRequireUserConsent):
             return .notDetermined
         case OSStatus(errAEEventNotPermitted):
+            JumpBarLog.finder.info("Finder Automation permission denied (OSStatus=\(status, privacy: .public))")
             return .denied
         case OSStatus(procNotFound):
             return .finderNotRunning
         default:
+            JumpBarLog.finder.warning("Unexpected Finder Automation OSStatus=\(status, privacy: .public)")
             return .notDetermined
         }
     }
 
+    /// Runs `AEDeterminePermissionToAutomateTarget` safely off `@MainActor`.
+    static func checkAutomationPermissionAsync(askUserIfNeeded: Bool = false) async -> FinderAutomationStatus {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let status = checkAutomationPermission(askUserIfNeeded: askUserIfNeeded)
+                continuation.resume(returning: status)
+            }
+        }
+    }
+
+    /// Opens Privacy & Security -> Automation settings so the user can approve Finder access.
+    @MainActor
+    static func openAutomationSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Launches Finder in the background if it is not currently running.
+    @MainActor
+    static func launchFinderIfNeeded() {
+        if let finderURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder") {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            NSWorkspace.shared.openApplication(at: finderURL, configuration: config)
+        }
+    }
+
+    /// Returns the most recently observed Finder Automation status without blocking.
+    func cachedAutomationStatus() -> FinderAutomationStatus {
+        lock.withLock { lastAutomationStatus }
+    }
+
+    /// Refreshes and caches Finder Automation permission off `@MainActor`.
+    @discardableResult
+    func refreshAutomationStatus(askUserIfNeeded: Bool = false) async -> FinderAutomationStatus {
+        let status = await Self.checkAutomationPermissionAsync(askUserIfNeeded: askUserIfNeeded)
+        lock.withLock {
+            lastAutomationStatus = status
+            if status != .granted {
+                cachedWindows = []
+            }
+        }
+        return status
+    }
+
     /// Returns the most recently cached open Finder folder paths immediately (non-blocking).
     func cachedOpenWindows() -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return cachedWindows
+        lock.withLock { cachedWindows }
     }
 
     /// Fetches open Finder windows (frontmost first, deduplicated, safe against virtual/network targets)
     /// off the main thread with a bounded timeout. Strictly requires `.granted` Automation permission so
-    /// opening a file dialog never triggers an unsolicited macOS permission prompt (P1-7).
+    /// opening a file dialog never triggers an unsolicited macOS permission prompt. Preserves the last
+    /// known-good list on transient script timeouts/errors instead of wiping healthy Finder chips.
     @discardableResult
     func fetchOpenWindows(forceRefresh: Bool = false, timeoutSeconds: TimeInterval = 1.4) async -> [String] {
-        let perm = Self.checkAutomationPermission(askUserIfNeeded: false)
+        let perm = await refreshAutomationStatus(askUserIfNeeded: false)
         guard perm == .granted else {
-            lock.withLock {
-                cachedWindows = []
-            }
             return []
         }
 
@@ -88,12 +134,16 @@ final class FinderBridge: @unchecked Sendable {
             return cachedIfFresh
         }
 
-        let paths = await runFinderScript(timeoutSeconds: timeoutSeconds)
-        lock.withLock {
-            cachedWindows = paths
-            lastFetchDate = Date()
+        if let paths = await runFinderScript(timeoutSeconds: timeoutSeconds) {
+            lock.withLock {
+                cachedWindows = paths
+                lastFetchDate = Date()
+            }
+            return paths
         }
-        return paths
+
+        // Preserve last known-good Finder windows on transient osascript timeout/error.
+        return cachedOpenWindows()
     }
 
     /// Checks whether a global Cocoa screen point lies inside a visible Finder window
@@ -118,14 +168,14 @@ final class FinderBridge: @unchecked Sendable {
             else { continue }
 
             if bounds.contains(cgPoint) {
-                // First topmost normal window under cursor determines what the user clicked!
+                // First topmost normal window under cursor determines what the user clicked.
                 return ownerName == "Finder"
             }
         }
         return false
     }
 
-    private func runFinderScript(timeoutSeconds: TimeInterval) async -> [String] {
+    private func runFinderScript(timeoutSeconds: TimeInterval) async -> [String]? {
         // AppleScript enumerates every Finder window in front-to-back order (`Finder windows`
         // preserves z-order), wrapping each target in `try` so Recents/Search/Computer/broken
         // mounts are skipped gracefully instead of failing the query.
@@ -151,38 +201,68 @@ final class FinderBridge: @unchecked Sendable {
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
                 process.arguments = ["-e", script]
 
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = FileHandle.nullDevice
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
 
                 let finishLock = NSLock()
                 var finished = false
-                func complete(_ result: [String]) {
+                func complete(_ result: [String]?) {
                     finishLock.lock()
-                    defer { finishLock.unlock() }
-                    guard !finished else { return }
+                    let shouldResume = !finished
                     finished = true
-                    continuation.resume(returning: result)
+                    finishLock.unlock()
+                    if shouldResume {
+                        continuation.resume(returning: result)
+                    }
                 }
 
                 do {
                     try process.run()
+                    let pid = process.processIdentifier
                     let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
                     timer.schedule(deadline: .now() + timeoutSeconds)
                     timer.setEventHandler {
+                        JumpBarLog.finder.warning(
+                            "Finder osascript timed out after \(timeoutSeconds, format: .fixed(precision: 2))s (pid=\(pid, privacy: .public))"
+                        )
                         if process.isRunning {
                             process.terminate()
+                            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+                                if process.isRunning {
+                                    _ = kill(pid, SIGKILL)
+                                }
+                            }
                         }
-                        complete([])
+                        try? stdoutPipe.fileHandleForReading.close()
+                        try? stderrPipe.fileHandleForReading.close()
+                        complete(nil)
                     }
                     timer.resume()
 
-                    let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+                    let errBox = FinderDataBox()
+                    let errGroup = DispatchGroup()
+                    errGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        let bytes = (try? stderrPipe.fileHandleForReading.readToEnd()) ?? Data()
+                        errBox.set(bytes)
+                        errGroup.leave()
+                    }
+
+                    let data = (try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data()
                     process.waitUntilExit()
                     timer.cancel()
+                    _ = errGroup.wait(timeout: .now() + 0.1)
+
                     guard process.terminationStatus == 0,
                           let output = String(data: data, encoding: .utf8) else {
-                        complete([])
+                        let errSnippet = String(data: errBox.get().prefix(256), encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        JumpBarLog.finder.warning(
+                            "Finder osascript exited with status \(process.terminationStatus, privacy: .public) (stderr: \(errSnippet, privacy: .public))"
+                        )
+                        complete(nil)
                         return
                     }
 
@@ -198,9 +278,23 @@ final class FinderBridge: @unchecked Sendable {
                     }
                     complete(results)
                 } catch {
-                    complete([])
+                    JumpBarLog.finder.warning("Failed to run Finder osascript: \(error.localizedDescription, privacy: .public)")
+                    complete(nil)
                 }
             }
         }
+    }
+}
+
+private final class FinderDataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ newData: Data) {
+        lock.withLock { data = newData }
+    }
+
+    func get() -> Data {
+        lock.withLock { data }
     }
 }

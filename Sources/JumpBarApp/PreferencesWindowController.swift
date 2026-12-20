@@ -19,23 +19,31 @@ final class PreferencesModel: ObservableObject {
     @Published var enableZoxide: Bool
     @Published var zoxideBinaryPath: String?
     @Published var zoxideCount: Int = 0
+    @Published var finderStatus: FinderAutomationStatus = .notDetermined
+    @Published var hotkeyRegistrationError: String?
     @Published var favorites: [FavoriteFolder]
     @Published var ignoredApps: [IgnoredAppEntry]
 
     private let configStore: ConfigStore
     private let tinycastStore: TinycastIndexStore
     private let zoxideLoader: ZoxideLoader
+    private let finderBridge: FinderBridge
+    private let hotkeyErrorProvider: () -> String?
     private let onSettingsChanged: () -> Void
 
     init(
         configStore: ConfigStore,
         tinycastStore: TinycastIndexStore,
         zoxideLoader: ZoxideLoader,
+        finderBridge: FinderBridge,
+        hotkeyErrorProvider: @escaping () -> String?,
         onSettingsChanged: @escaping () -> Void
     ) {
         self.configStore = configStore
         self.tinycastStore = tinycastStore
         self.zoxideLoader = zoxideLoader
+        self.finderBridge = finderBridge
+        self.hotkeyErrorProvider = hotkeyErrorProvider
         self.onSettingsChanged = onSettingsChanged
 
         let cfg = configStore.config
@@ -51,6 +59,8 @@ final class PreferencesModel: ObservableObject {
         self.enableZoxide = cfg.enableZoxide
         self.zoxideBinaryPath = zoxideLoader.locateBinary()
         self.zoxideCount = zoxideLoader.cachedSnapshot().count
+        self.finderStatus = finderBridge.cachedAutomationStatus()
+        self.hotkeyRegistrationError = hotkeyErrorProvider()
         self.favorites = cfg.favorites
         self.ignoredApps = cfg.ignoredApps
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
@@ -71,14 +81,49 @@ final class PreferencesModel: ObservableObject {
         ignoredApps = cfg.ignoredApps
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
         tinycastStatus = tinycastStore.snapshot().status
+        hotkeyRegistrationError = hotkeyErrorProvider()
         refreshTinycastAsync(force: false)
-        zoxideBinaryPath = zoxideLoader.locateBinary()
+        // Force re-check zoxide binary so post-launch installations are discovered immediately.
+        zoxideBinaryPath = zoxideLoader.locateBinary(forceRefresh: true)
         zoxideCount = zoxideLoader.cachedSnapshot().count
         if enableZoxide {
             Task { [weak self] in
                 guard let self else { return }
                 let entries = await self.zoxideLoader.loadEntries()
                 self.zoxideCount = entries.count
+            }
+        }
+        finderStatus = finderBridge.cachedAutomationStatus()
+        Task { [weak self] in
+            guard let self else { return }
+            let status = await self.finderBridge.refreshAutomationStatus(askUserIfNeeded: false)
+            self.finderStatus = status
+        }
+    }
+
+    func handleFinderAutomationAction() {
+        switch finderStatus {
+        case .granted:
+            return
+        case .finderNotRunning:
+            FinderBridge.launchFinderIfNeeded()
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                guard let self else { return }
+                self.finderStatus = await self.finderBridge.refreshAutomationStatus(askUserIfNeeded: false)
+                self.onSettingsChanged()
+            }
+        case .denied:
+            FinderBridge.openAutomationSettings()
+        case .notDetermined:
+            Task { [weak self] in
+                guard let self else { return }
+                let status = await self.finderBridge.refreshAutomationStatus(askUserIfNeeded: true)
+                self.finderStatus = status
+                if status == .denied {
+                    FinderBridge.openAutomationSettings()
+                }
+                self.onSettingsChanged()
             }
         }
     }
@@ -352,6 +397,35 @@ private struct SourcesTab: View {
                     .padding(6)
                 }
 
+                // Finder Automation Card
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("Finder Windows", systemImage: "macwindow")
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            StatusPill(
+                                text: model.finderStatus.label,
+                                color: finderPillColor
+                            )
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("Reads open Finder windows for 1-click quick chips and background Finder clicks.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if let actionLabel = finderActionTitle {
+                                Button(actionLabel) {
+                                    model.handleFinderAutomationAction()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+
                 // zoxide Card
                 GroupBox {
                     VStack(alignment: .leading, spacing: 8) {
@@ -431,6 +505,23 @@ private struct SourcesTab: View {
             .padding(.vertical, 4)
         }
     }
+
+    private var finderPillColor: Color {
+        switch model.finderStatus {
+        case .granted: return .green
+        case .notDetermined, .denied: return .orange
+        case .finderNotRunning: return .secondary
+        }
+    }
+
+    private var finderActionTitle: String? {
+        switch model.finderStatus {
+        case .granted: return nil
+        case .notDetermined: return "Grant Access"
+        case .denied: return "Open Settings"
+        case .finderNotRunning: return "Launch Finder"
+        }
+    }
 }
 
 private struct ShortcutsTab: View {
@@ -460,6 +551,16 @@ private struct ShortcutsTab: View {
                 Text("Shortcuts are active only while a macOS Open or Save dialog is open, so they never conflict with Terminal, editors, or browsers.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
+
+                if let hotkeyErr = model.hotkeyRegistrationError, !hotkeyErr.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(hotkeyErr)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.orange)
+                    }
+                }
             }
 
             Section {
@@ -613,12 +714,16 @@ final class PreferencesWindowController {
         configStore: ConfigStore,
         tinycastStore: TinycastIndexStore,
         zoxideLoader: ZoxideLoader,
+        finderBridge: FinderBridge,
+        hotkeyErrorProvider: @escaping () -> String?,
         onSettingsChanged: @escaping () -> Void
     ) {
         self.model = PreferencesModel(
             configStore: configStore,
             tinycastStore: tinycastStore,
             zoxideLoader: zoxideLoader,
+            finderBridge: finderBridge,
+            hotkeyErrorProvider: hotkeyErrorProvider,
             onSettingsChanged: onSettingsChanged
         )
         // Ensure dual shortcut recorders are strictly mutually exclusive (P2-2).
@@ -628,6 +733,10 @@ final class PreferencesWindowController {
         searchRecorder.onWillStartRecording = { [weak primaryRecorder] in
             primaryRecorder?.stop()
         }
+    }
+
+    func updateHotkeyError(_ message: String?) {
+        model.hotkeyRegistrationError = message
     }
 
     func show() {

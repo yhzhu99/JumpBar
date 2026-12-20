@@ -349,6 +349,7 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         statusLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         statusPill.addSubview(statusIcon)
         statusPill.addSubview(statusLabel)
 
@@ -389,6 +390,9 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         addSubview(searchField)
         addSubview(rightStack)
 
+        let preferredSearchMinWidth = searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 180)
+        preferredSearchMinWidth.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: DockGeometry.defaultBarHeight),
 
@@ -403,7 +407,8 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
             searchField.leadingAnchor.constraint(equalTo: brandBadge.trailingAnchor, constant: 8),
             searchField.centerYAnchor.constraint(equalTo: centerYAnchor),
             searchField.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -8),
-            searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
+            preferredSearchMinWidth,
+            searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 80),
 
             rightStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
             rightStack.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -417,7 +422,7 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
             statusLabel.leadingAnchor.constraint(equalTo: statusIcon.trailingAnchor, constant: 4.5),
             statusLabel.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -8.5),
             statusLabel.centerYAnchor.constraint(equalTo: statusPill.centerYAnchor),
-            statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 190)
+            statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 280)
         ])
 
         updateVisualAppearance()
@@ -472,10 +477,12 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         updateRightControlsVisibility()
     }
 
-    /// Displays a calm inline confirmation or warning pill (~850ms) without shifting bar height.
-    func showTransientStatus(_ text: String, isWarning: Bool = false, duration: TimeInterval = 0.85) {
+    /// Displays a calm inline confirmation (0.9s) or warning pill (2.4s) without shifting bar height.
+    func showTransientStatus(_ text: String, isWarning: Bool = false, duration: TimeInterval? = nil) {
         statusDismissWork?.cancel()
+        let effectiveDuration = duration ?? (isWarning ? 2.4 : 0.9)
         statusLabel.stringValue = text
+        statusLabel.toolTip = text
         statusIcon.image = NSImage(
             systemSymbolName: isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
             accessibilityDescription: isWarning ? "Warning" : "Done"
@@ -494,7 +501,7 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
             }
         }
         statusDismissWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDuration, execute: work)
     }
 
     // MARK: - Layout & Appearance
