@@ -15,7 +15,7 @@ for arg in "$@"; do
     esac
 done
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
 DIST_APP="$ROOT_DIR/dist/JumpBar.app"
 TARGET="/Applications/JumpBar.app"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"

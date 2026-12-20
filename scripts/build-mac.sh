@@ -15,7 +15,7 @@ for arg in "$@"; do
     esac
 done
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT_DIR"
 
 APP_NAME="JumpBar"

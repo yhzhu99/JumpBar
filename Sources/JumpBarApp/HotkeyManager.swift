@@ -31,6 +31,7 @@ final class HotkeyManager {
     }
 
     func updateSpecs(primary: HotkeySpec, search: HotkeySpec) {
+        guard primary != primarySpec || search != searchSpec else { return }
         self.primarySpec = primary
         self.searchSpec = search
         if isActive {

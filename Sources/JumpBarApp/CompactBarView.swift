@@ -349,7 +349,8 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         statusLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        // Strictly higher than `preferredSearchMinWidth` (750) so warning pills stay readable on narrow 460–570pt dialogs.
+        statusLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(800), for: .horizontal)
         statusPill.addSubview(statusIcon)
         statusPill.addSubview(statusLabel)
 
