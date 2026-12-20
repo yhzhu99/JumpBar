@@ -6,11 +6,51 @@ public struct OnScreenWindowSnapshot: Equatable, Sendable {
     public let ownerPID: pid_t
     public let layer: Int
     public let bounds: CGRect
+    public let windowNumber: Int
 
-    public init(ownerPID: pid_t, layer: Int, bounds: CGRect) {
+    public init(ownerPID: pid_t, layer: Int, bounds: CGRect, windowNumber: Int = 0) {
         self.ownerPID = ownerPID
         self.layer = layer
         self.bounds = bounds
+        self.windowNumber = windowNumber
+    }
+}
+
+/// Pure consecutive-miss hysteresis state machine preventing transient AX hiccups from
+/// flash-hiding the companion panel or wiping the user's active search query.
+public struct DialogPresenceHysteresis: Equatable, Sendable {
+    public let missThreshold: Int
+    public let gracePeriod: TimeInterval
+
+    public private(set) var consecutiveMisses: Int = 0
+    public private(set) var firstMissTimestamp: Date?
+
+    public init(missThreshold: Int = 2, gracePeriod: TimeInterval = 0.40) {
+        self.missThreshold = max(1, missThreshold)
+        self.gracePeriod = max(0, gracePeriod)
+    }
+
+    public mutating func reset() {
+        consecutiveMisses = 0
+        firstMissTimestamp = nil
+    }
+
+    /// Records a missed dialog detection probe and returns `true` only once the hysteresis
+    /// condition (`missThreshold` consecutive misses OR `gracePeriod` elapsed after a miss) is met.
+    /// Never triggers while `isJumpInProgress` is `true`.
+    public mutating func recordMiss(now: Date = Date(), isJumpInProgress: Bool = false) -> Bool {
+        guard !isJumpInProgress else { return false }
+        if firstMissTimestamp == nil {
+            firstMissTimestamp = now
+        }
+        consecutiveMisses += 1
+        if consecutiveMisses >= missThreshold {
+            return true
+        }
+        if let first = firstMissTimestamp, now.timeIntervalSince(first) >= gracePeriod {
+            return true
+        }
+        return false
     }
 }
 
@@ -233,7 +273,30 @@ public enum DialogHeuristics {
         }
     }
 
-    /// Identifies macOS's native "Go to the Folder" sheet (`⇧⌘G`) across macOS 14–27.
+    /// Physical HID modifier flags that can interfere with synthetic `⇧⌘G` / `Return` key events.
+    public static let conflictingPhysicalModifiers: CGEventFlags = [
+        .maskControl,
+        .maskAlternate,
+        .maskCommand,
+        .maskShift,
+        .maskSecondaryFn
+    ]
+
+    /// Returns `true` when none of the conflicting physical modifiers (`⌃`, `⌥`, `⌘`, `⇧`, `Fn`) are held.
+    public static func arePhysicalModifiersClear(_ flags: CGEventFlags) -> Bool {
+        flags.intersection(conflictingPhysicalModifiers).isEmpty
+    }
+
+    /// Verifies that GoToWindow's `PathTextField` `kAXValueAttribute` reflects the injected normalized path.
+    public static func didPathFieldAbsorb(fieldValue: String?, expectedPath: String) -> Bool {
+        guard let fieldValue, !fieldValue.isEmpty else { return false }
+        let normalizedExpected = PathUtilities.normalizePath(expectedPath)
+        guard !normalizedExpected.isEmpty else { return false }
+        let normalizedField = PathUtilities.normalizePath(fieldValue)
+        return normalizedField == normalizedExpected || fieldValue == normalizedExpected
+    }
+
+    /// Identifies macOS's native "Go to the Folder" sheet (`⇧⌘G`) across macOS 14–27 and common locales.
     public static func isGoToSheet(
         identifier: String,
         title: String = "",
@@ -245,11 +308,17 @@ public enum DialogHeuristics {
         if childIdentifiers.contains("PathTextField") {
             return true
         }
-        let lowerTitle = title.lowercased()
-        if lowerTitle == "go to folder" || lowerTitle == "go to the folder" {
+        let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalizedTitle {
+        case "go to folder",
+             "go to the folder",
+             "前往文件夹",
+             "前往檔案夾",
+             "フォルダへ移動":
             return true
+        default:
+            return false
         }
-        return false
     }
 
     /// Identifies whether a candidate text input element is the Go-To Folder path field

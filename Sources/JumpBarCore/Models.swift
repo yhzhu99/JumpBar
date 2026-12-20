@@ -577,6 +577,12 @@ public struct ActiveDialogSnapshot: Equatable, Sendable {
     }
 
     public let hostPID: pid_t
+    /// Actual AX owner PID for the dialog element (`xpcPID` for Powerbox `openAndSavePanelService`,
+    /// or `hostPID` for in-process dialogs).
+    public let dialogElementPID: pid_t
+    /// Stable dialog window identity (`CGWindowID` or AX hash) used to distinguish separate dialogs
+    /// within the same host application.
+    public let windowIdentity: String
     public let hostBundleIdentifier: String
     public let hostAppName: String
     public let dialogKind: DialogKind
@@ -590,6 +596,8 @@ public struct ActiveDialogSnapshot: Equatable, Sendable {
 
     public init(
         hostPID: pid_t,
+        dialogElementPID: pid_t? = nil,
+        windowIdentity: String = "",
         hostBundleIdentifier: String,
         hostAppName: String,
         dialogKind: DialogKind,
@@ -599,6 +607,8 @@ public struct ActiveDialogSnapshot: Equatable, Sendable {
         currentDirectoryPath: String? = nil
     ) {
         self.hostPID = hostPID
+        self.dialogElementPID = dialogElementPID ?? hostPID
+        self.windowIdentity = windowIdentity
         self.hostBundleIdentifier = hostBundleIdentifier
         self.hostAppName = hostAppName
         self.dialogKind = dialogKind
@@ -606,5 +616,19 @@ public struct ActiveDialogSnapshot: Equatable, Sendable {
         self.cocoaFrame = cocoaFrame
         self.wherePopupTitle = wherePopupTitle
         self.currentDirectoryPath = currentDirectoryPath
+    }
+
+    /// Returns `true` when both snapshots refer to the same live dialog instance
+    /// (distinguishing two separate dialogs within the same host application).
+    public func representsSameDialog(as other: ActiveDialogSnapshot) -> Bool {
+        guard hostPID == other.hostPID,
+              dialogElementPID == other.dialogElementPID,
+              dialogKind == other.dialogKind else {
+            return false
+        }
+        if !windowIdentity.isEmpty || !other.windowIdentity.isEmpty {
+            return windowIdentity == other.windowIdentity
+        }
+        return true
     }
 }
