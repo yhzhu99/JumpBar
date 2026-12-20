@@ -76,6 +76,7 @@ final class AccessibilityMonitor {
     private var pollTimer: Timer?
     private var isActiveDialogHeartbeat = false
     private var pendingRefreshWork: DispatchWorkItem?
+    private var pendingRequiresFullScan = false
     private var lastSnapshot: ActiveDialogSnapshot?
     private var lastDialogKnownPath: [pid_t: String] = [:]
     private var hysteresis = DialogPresenceHysteresis(missThreshold: 2, gracePeriod: 0.40)
@@ -166,6 +167,7 @@ final class AccessibilityMonitor {
         pollTimer = nil
         pendingRefreshWork?.cancel()
         pendingRefreshWork = nil
+        pendingRequiresFullScan = false
         isPollInFlight = false
         needsFollowUpPoll = false
         followUpRequiresFullScan = false
@@ -186,6 +188,9 @@ final class AccessibilityMonitor {
         isPaused = paused
         pollGeneration &+= 1
         if paused {
+            pendingRefreshWork?.cancel()
+            pendingRefreshWork = nil
+            pendingRequiresFullScan = false
             clearActiveDialog()
         } else {
             refreshNow(requireFullScan: true)
@@ -203,6 +208,7 @@ final class AccessibilityMonitor {
         if inProgress {
             pendingRefreshWork?.cancel()
             pendingRefreshWork = nil
+            pendingRequiresFullScan = false
             needsFollowUpPoll = false
             followUpRequiresFullScan = false
         } else {
@@ -399,7 +405,7 @@ final class AccessibilityMonitor {
 
     private func handleAppTerminated(pid: pid_t) {
         lastDialogKnownPath.removeValue(forKey: pid)
-        if activeHostPID == pid || lastSnapshot?.hostPID == pid {
+        if activeHostPID == pid || lastSnapshot?.hostPID == pid || lastSnapshot?.dialogElementPID == pid {
             clearActiveDialog()
         }
         if observedPID == pid {
@@ -436,10 +442,16 @@ final class AccessibilityMonitor {
 
     private func scheduleCoalescedRefresh(delay: TimeInterval, requireFullScan: Bool) {
         guard isRunning, !isPaused, !isJumpInProgress else { return }
+        // Sticky-OR ensures a lightweight move/resize callback never downgrades a pending full scan.
+        pendingRequiresFullScan = pendingRequiresFullScan || requireFullScan
         pendingRefreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                self?.refreshNow(requireFullScan: requireFullScan)
+                guard let self else { return }
+                let fullScan = self.pendingRequiresFullScan
+                self.pendingRequiresFullScan = false
+                self.pendingRefreshWork = nil
+                self.refreshNow(requireFullScan: fullScan)
             }
         }
         pendingRefreshWork = work
@@ -725,11 +737,15 @@ private enum AXDialogInspector {
         }
 
         let cocoaFrame = DockGeometry.axRectToCocoaRect(axRect, primaryScreenHeight: request.primaryScreenHeight)
-        let windowID = resolveWindowIdentity(
+        let rawWindowID = resolveWindowIdentity(
             element: element,
             elementPID: previous.dialogElementPID,
             axRect: axRect,
             onScreenWindows: onScreenWindows
+        )
+        let windowID = DialogHeuristics.stabilizeTrackedWindowIdentity(
+            previousIdentity: previous.windowIdentity,
+            resolvedIdentity: rawWindowID
         )
 
         var whereTitle = previous.wherePopupTitle
@@ -1021,12 +1037,23 @@ private enum AXDialogInspector {
         AXUIElementGetPid(element, &rawElementPID)
         let dialogElementPID = (rawElementPID > 0) ? rawElementPID : request.hostPID
 
-        let windowIdentity = resolveWindowIdentity(
+        let rawWindowID = resolveWindowIdentity(
             element: element,
             elementPID: dialogElementPID,
             axRect: axRect,
             onScreenWindows: onScreenWindows
         )
+        let windowIdentity: String
+        if let tracked = request.trackedElement,
+           let prevSnap = request.trackedSnapshot,
+           CFEqual(tracked.element, element) {
+            windowIdentity = DialogHeuristics.stabilizeTrackedWindowIdentity(
+                previousIdentity: prevSnap.windowIdentity,
+                resolvedIdentity: rawWindowID
+            )
+        } else {
+            windowIdentity = rawWindowID
+        }
 
         let cocoaFrame = DockGeometry.axRectToCocoaRect(axRect, primaryScreenHeight: request.primaryScreenHeight)
         let knownPath = resolveCurrentDirectory(
