@@ -150,10 +150,11 @@ public struct IndexedDirectory: Hashable, Sendable {
     public let name: String
     public let displayPath: String
     public let displayParentPath: String
-    public let lowercaseName: String
-    public let lowercaseDisplayPath: String
     public let lowercaseDisplayPathUTF8: [UInt8]
     public let modifiedAt: TimeInterval
+
+    public var lowercaseName: String { name.lowercased() }
+    public var lowercaseDisplayPath: String { displayPath.lowercased() }
 
     /// Fast pure-Swift initializer for already-normalized paths from Tinycast `index.bin`
     /// (avoids 30,000+ Objective-C `NSString.standardizingPath` calls during parsing).
@@ -172,9 +173,11 @@ public struct IndexedDirectory: Hashable, Sendable {
         if preNormalizedPath == normalizedHome {
             abbreviated = "~"
         } else if !normalizedHome.isEmpty && preNormalizedPath.hasPrefix(normalizedHome) {
-            let idx = preNormalizedPath.index(preNormalizedPath.startIndex, offsetBy: normalizedHome.count)
-            if idx < preNormalizedPath.endIndex && preNormalizedPath[idx] == "/" {
-                abbreviated = "~" + preNormalizedPath[idx...]
+            let homeUTF8Count = normalizedHome.utf8.count
+            let utf8 = preNormalizedPath.utf8
+            let idx = utf8.index(utf8.startIndex, offsetBy: homeUTF8Count)
+            if idx < utf8.endIndex && utf8[idx] == 0x2F { // '/'
+                abbreviated = "~" + String(preNormalizedPath[idx...])
             } else {
                 abbreviated = preNormalizedPath
             }
@@ -185,17 +188,37 @@ public struct IndexedDirectory: Hashable, Sendable {
         self.displayPath = abbreviated
         if abbreviated == "/" || abbreviated == "~" {
             self.displayParentPath = abbreviated
-        } else if let lastSlash = abbreviated.lastIndex(of: "/") {
-            self.displayParentPath = (lastSlash == abbreviated.startIndex) ? "/" : String(abbreviated[..<lastSlash])
+        } else if let lastSlash = abbreviated.utf8.lastIndex(of: 0x2F) {
+            self.displayParentPath = (lastSlash == abbreviated.utf8.startIndex)
+                ? "/"
+                : String(abbreviated[..<lastSlash])
         } else {
             self.displayParentPath = "/"
         }
 
-        let lowerName = name.lowercased()
-        let lowerPath = abbreviated.lowercased()
-        self.lowercaseName = lowerName
-        self.lowercaseDisplayPath = lowerPath
-        self.lowercaseDisplayPathUTF8 = Array(lowerPath.utf8)
+        var pathBytes = Array(abbreviated.utf8)
+        var needsUnicodeLower = false
+        var bi = 0
+        let bCount = pathBytes.count
+        while bi < bCount {
+            let b = pathBytes[bi]
+            if b < 0x80 {
+                if b >= 65 && b <= 90 {
+                    pathBytes[bi] = b &+ 32
+                }
+                bi &+= 1
+            } else if b >= 0xE3 && b <= 0xE9 && bi + 2 < bCount
+                && (pathBytes[bi &+ 1] & 0xC0) == 0x80
+                && (pathBytes[bi &+ 2] & 0xC0) == 0x80 {
+                // U+3000..U+9FFF (CJK Ideographs/Kana/Punctuation) is 100% caseless in Unicode.
+                bi &+= 3
+            } else {
+                needsUnicodeLower = true
+                break
+            }
+        }
+
+        self.lowercaseDisplayPathUTF8 = needsUnicodeLower ? Array(abbreviated.lowercased().utf8) : pathBytes
         self.modifiedAt = modifiedAt
     }
 
@@ -213,11 +236,7 @@ public struct IndexedDirectory: Hashable, Sendable {
         let abbreviated = PathUtilities.abbreviateHome(normalized, homeDirectory: homeDirectory)
         self.displayPath = abbreviated
         self.displayParentPath = PathUtilities.abbreviatedParentPath(for: normalized, homeDirectory: homeDirectory)
-        let lowerName = folderName.lowercased()
-        let lowerPath = abbreviated.lowercased()
-        self.lowercaseName = lowerName
-        self.lowercaseDisplayPath = lowerPath
-        self.lowercaseDisplayPathUTF8 = Array(lowerPath.utf8)
+        self.lowercaseDisplayPathUTF8 = Array(abbreviated.lowercased().utf8)
         self.modifiedAt = modifiedAt
     }
 }

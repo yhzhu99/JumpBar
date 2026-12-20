@@ -213,6 +213,27 @@ struct TinycastIndexReaderTests {
         let report = try #require(parsed.files.first { $0.name == "实验报告.pdf" })
         #expect(parsed.index.displayPath(for: report) == "~/Desktop/Project Alpha/测试目录/实验报告.pdf")
         #expect(parsed.directories[Int(report.parentDirIndex)].displayPath == "~/Desktop/Project Alpha/测试目录")
+
+        // Verify caseless CJK fast path and full Unicode fallback (Greek/Cyrillic/accented Latin) match exact lowercasing
+        let intlData = buildIndexData(roots: [
+            SyntheticNode(name: "/Users/alice/Café测试", isDir: true, children: [
+                SyntheticNode(name: "2026实验REPORT.PDF", isDir: false),
+                SyntheticNode(name: "Αθήνα.md", isDir: false),
+                SyntheticNode(name: "Привет.pdf", isDir: false)
+            ])
+        ])
+        let intlParsed = try TinycastIndexReader.parseIndex(from: intlData, homeDirectory: "/Users/alice")
+        let cafeDir = try #require(intlParsed.directories.first)
+        #expect(String(decoding: cafeDir.lowercaseDisplayPathUTF8, as: UTF8.self) == "~/café测试")
+        for expected in ["2026实验report.pdf", "αθήνα.md", "привет.pdf"] {
+            let match = intlParsed.files.contains { f in
+                let start = Int(f.lowerNameOffset)
+                let end = start + Int(f.lowerNameLength)
+                let arenaStr = String(decoding: intlParsed.index.fileLowerNameArena[start..<end], as: UTF8.self)
+                return arenaStr == expected
+            }
+            #expect(match, "Expected lowercased arena entry \(expected)")
+        }
     }
 
     @Test("Handles > 64 nodes spanning multiple bitset words with rank table")
