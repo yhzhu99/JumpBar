@@ -4,28 +4,32 @@ import Foundation
 import JumpBarCore
 
 /// Result of a zero-clipboard, zero-IME `⇧⌘G` path injection into a macOS Open/Save dialog.
-enum PathInjectionResult: Sendable {
+enum PathInjectionResult: Sendable, Equatable {
     case success(resolvedPath: String)
-    case pathUnavailable(String)
+    case pathNotFound(String)
     case accessibilityNotTrusted
     case goToSheetDidNotAppear
     case failedToSetPath
     case confirmTimedOut
+    case cancelled
 }
 
 /// Bulletproof macOS Open/Save dialog path switcher.
 ///
-/// Empirically verified on macOS 27.2.1 (and macOS 14–26):
-/// 1. Validates directory availability off the serial injection queue with a strict timeout so
-///    disconnected external/network volumes never wedge subsequent jumps.
-/// 2. Ensures the target host application is frontmost/key without touching `NSPasteboard`.
-/// 3. Waits boundedly for physical `Control`/`Option`/`Command` keys to release and uses
-///    `CGEventSource(stateID: .privateState)` so held hotkey modifiers never corrupt `⇧⌘G` or `Return`.
-/// 4. Polls boundedly (10ms intervals up to 650ms) via AX for `PathTextField` inside `GoToWindow`.
-/// 5. Sets the exact POSIX path via `AXUIElementSetAttributeValue(field, kAXValueAttribute, path)` —
-///    never typing characters through IMEs (Rime/Pinyin/Japanese/Korean) and never modifying clipboard.
-/// 6. Waits for `GoToWindow` to absorb the path preview, posts a single `Return` via `.cgSessionEventTap`,
-///    and verifies `GoToWindow` dismisses cleanly.
+/// Empirically verified against live WindowServer & ViewBridge traces on macOS 14–27:
+/// 1. Runs a fast 3-state POSIX `lstat`/`stat` probe off the serial injection queue (`1.0s` timeout),
+///    blocking ONLY confirmed `.notFound` while letting `.indeterminate` (TCC `EPERM`/`EACCES` or slow
+///    mount timeout) pass through to Powerbox (`openAndSavePanelService`).
+/// 2. Restores focus cleanly in one place (resigning `JumpBarPanel` key focus and activating `hostPID`
+///    only when not already frontmost), then waits for keyboard focus to leave JumpBar plus a 35ms
+///    ViewBridge settle window for XPC Powerbox dialogs.
+/// 3. Waits boundedly for physical `⌃`/`⌥`/`⌘`/`⇧`/`Fn` modifiers to clear and posts private-state
+///    synthetic `⇧⌘G`, searching BOTH `dialogElementPID` (XPC) and `hostPID` `AXWindows` + focused element,
+///    with one safe retry if `GoToWindow` misses the first event.
+/// 4. Sets the exact UTF-8/Unicode/CJK POSIX path via `kAXValueAttribute` (zero clipboard, zero IME),
+///    verifies `PathTextField` absorbed the normalized path, posts one `Return`, confirms `GoToWindow`
+///    dismisses via authoritative window queries, and sends `Escape` on confirm timeout so `GoToWindow`
+///    is never left orphaned on screen.
 final class PathInjector: @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "com.yhzhu99.JumpBar.PathInjector", qos: .userInteractive)
     private let probeQueue = DispatchQueue(
@@ -34,39 +38,74 @@ final class PathInjector: @unchecked Sendable {
         attributes: .concurrent
     )
 
-    /// Navigates the active file dialog belonging to `hostPID` directly to `targetPath`
-    /// (a directory path, or a full file path when selecting a file in an Open dialog).
-    func inject(path rawPath: String, hostPID: pid_t, requireDirectory: Bool = false) async -> PathInjectionResult {
+    private static let probeTimeoutSeconds: TimeInterval = 1.0
+    private static let xpcViewBridgeSettleSeconds: TimeInterval = 0.035
+
+    /// Navigates the active file dialog belonging to `hostPID` (and AX owner `dialogElementPID`)
+    /// directly to `targetPath`.
+    func inject(
+        path rawPath: String,
+        hostPID: pid_t,
+        dialogElementPID: pid_t? = nil,
+        requireDirectory: Bool = false
+    ) async -> PathInjectionResult {
         guard AXIsProcessTrusted() else {
+            JumpBarLog.pathInjector.warning("Aborted jump: Accessibility permission not granted")
             return .accessibilityNotTrusted
         }
 
         let normalized = PathUtilities.normalizePath(rawPath)
         guard !normalized.isEmpty else {
-            return .pathUnavailable(rawPath)
+            JumpBarLog.pathInjector.warning("Aborted jump: empty normalized path")
+            return .pathNotFound(rawPath)
         }
 
-        // Check volume/path existence on a concurrent queue with a bounded timeout so a
-        // stalled network share never wedges the serial `workQueue`.
-        let exists = await checkPathExistsWithTimeout(
+        // 1. Pre-flight 3-state probe on concurrent queue so hung mounts never wedge `workQueue`.
+        let probeStart = CFAbsoluteTimeGetCurrent()
+        let probeResult = await probePathWithTimeout(
             normalized,
             requireDirectory: requireDirectory,
-            timeoutSeconds: 0.35
+            timeoutSeconds: Self.probeTimeoutSeconds
         )
-        guard exists else {
-            return .pathUnavailable(normalized)
+        let probeMs = (CFAbsoluteTimeGetCurrent() - probeStart) * 1000.0
+
+        switch probeResult {
+        case .exists(let isDir):
+            JumpBarLog.pathInjector.debug(
+                "Pre-flight probe confirmed exists (isDir=\(isDir, privacy: .public)) in \(probeMs, format: .fixed(precision: 1))ms"
+            )
+        case .notFound:
+            JumpBarLog.pathInjector.info(
+                "Pre-flight probe confirmed notFound (requireDirectory=\(requireDirectory, privacy: .public)) in \(probeMs, format: .fixed(precision: 1))ms"
+            )
+            return .pathNotFound(normalized)
+        case .indeterminate(let reason):
+            // Crucial TCC / slow-mount pass-through: Powerbox owns the user's file-dialog privileges.
+            JumpBarLog.pathInjector.info(
+                "Pre-flight probe indeterminate (\(reason.rawValue, privacy: .public)) after \(probeMs, format: .fixed(precision: 1))ms; passing through to dialog"
+            )
         }
 
-        // Ensure host app is frontmost before posting Shift+Cmd+G.
+        // 2. Centralized single focus handoff on MainActor (eliminates double `app.activate` churn).
+        let effectiveDialogPID = (dialogElementPID ?? 0) > 0 ? (dialogElementPID ?? hostPID) : hostPID
         await MainActor.run {
-            if let app = NSRunningApplication(processIdentifier: hostPID) {
+            if let keyWin = NSApp.keyWindow, keyWin is JumpBarPanel {
+                keyWin.resignKey()
+            }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != hostPID,
+               let app = NSRunningApplication(processIdentifier: hostPID),
+               !app.isTerminated {
                 app.activate(options: [.activateAllWindows])
             }
         }
 
         return await withCheckedContinuation { continuation in
             workQueue.async {
-                let result = self.performInjectionSync(path: normalized, hostPID: hostPID)
+                let result = self.performInjectionSync(
+                    path: normalized,
+                    hostPID: hostPID,
+                    dialogElementPID: effectiveDialogPID
+                )
                 continuation.resume(returning: result)
             }
         }
@@ -75,13 +114,13 @@ final class PathInjector: @unchecked Sendable {
     private final class OnceContinuation: @unchecked Sendable {
         private let lock = NSLock()
         private var resumed = false
-        private let continuation: CheckedContinuation<Bool, Never>
+        private let continuation: CheckedContinuation<PathProbeResult, Never>
 
-        init(_ continuation: CheckedContinuation<Bool, Never>) {
+        init(_ continuation: CheckedContinuation<PathProbeResult, Never>) {
             self.continuation = continuation
         }
 
-        func resumeOnce(_ value: Bool) {
+        func resumeOnce(_ value: PathProbeResult) {
             let shouldResume = lock.withLock {
                 if resumed { return false }
                 resumed = true
@@ -93,135 +132,387 @@ final class PathInjector: @unchecked Sendable {
         }
     }
 
-    private func checkPathExistsWithTimeout(
+    private func probePathWithTimeout(
         _ path: String,
         requireDirectory: Bool,
         timeoutSeconds: TimeInterval
-    ) async -> Bool {
+    ) async -> PathProbeResult {
         await withCheckedContinuation { continuation in
             let once = OnceContinuation(continuation)
             let timer = DispatchSource.makeTimerSource(queue: probeQueue)
             timer.schedule(deadline: .now() + timeoutSeconds)
             timer.setEventHandler {
-                once.resumeOnce(false)
+                once.resumeOnce(.indeterminate(.timeout))
             }
             timer.resume()
 
             probeQueue.async {
-                let ok = PathUtilities.itemExists(path, requireDirectory: requireDirectory)
+                let result = PathUtilities.probePath(path, requireDirectory: requireDirectory)
                 timer.cancel()
-                once.resumeOnce(ok)
+                once.resumeOnce(result)
             }
         }
     }
 
-    private func performInjectionSync(path: String, hostPID: pid_t) -> PathInjectionResult {
-        // 1. Wait briefly until hostPID becomes frontmost (max 300ms).
-        for _ in 0..<20 {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == hostPID {
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.015)
+    // MARK: - Serial Injection Pipeline
+
+    private func performInjectionSync(
+        path: String,
+        hostPID: pid_t,
+        dialogElementPID: pid_t
+    ) -> PathInjectionResult {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let isXPC = (dialogElementPID > 0 && dialogElementPID != hostPID)
+        let handoffStart = CFAbsoluteTimeGetCurrent()
+
+        // 1. Wait until hostPID is frontmost and keyboard focus has left JumpBar (+ ViewBridge settle for XPC).
+        guard waitForDialogFocusHandoff(
+            hostPID: hostPID,
+            dialogElementPID: dialogElementPID,
+            selfPID: selfPID,
+            isXPC: isXPC,
+            handoffStart: handoffStart
+        ) else {
+            JumpBarLog.pathInjector.info("Cancelled jump: host pid=\(hostPID, privacy: .public) no longer frontmost or terminated")
+            return .cancelled
         }
 
-        // 2. Bounded wait (~220ms max) for physical hotkey modifiers (Control/Option/Command)
-        // to release after ⌃G or ⌘1–⌘9 so physical key-up never merges with synthetic ⇧⌘G.
+        // 2. Bounded wait (~220ms max) for physical hotkey modifiers (⌃/⌥/⌘/⇧/Fn) to release
+        // so physical key-up never merges with synthetic ⇧⌘G or Return.
         waitForPhysicalModifiersToClear(maxWaitSeconds: 0.22)
 
-        let appElement = AXUIElementCreateApplication(hostPID)
-        AXUIElementSetMessagingTimeout(appElement, 0.25)
+        let searchApps = makeSearchAppElements(hostPID: hostPID, dialogElementPID: dialogElementPID)
 
-        // If GoToWindow is somehow already open, reuse it; otherwise trigger Shift+Cmd+G.
-        var goToContext = findGoToSheetAndField(appElement: appElement)
+        // 3. Reuse an already-open GoToWindow if present; otherwise post ⇧⌘G with one bounded retry.
+        var goToContext = findGoToSheetAndField(searchApps: searchApps)
         if goToContext == nil {
-            // Virtual key 5 = ANSI 'G'
-            postKeyEvent(virtualKey: 5, flags: [.maskCommand, .maskShift])
+            goToContext = triggerAndAwaitGoToSheet(
+                searchApps: searchApps,
+                hostPID: hostPID,
+                dialogElementPID: dialogElementPID,
+                waitSteps: 26 // 260ms
+            )
+        }
 
-            // Bounded poll at 10ms intervals up to 650ms.
-            for _ in 0..<65 {
-                Thread.sleep(forTimeInterval: 0.01)
-                if let found = findGoToSheetAndField(appElement: appElement) {
-                    goToContext = found
-                    break
-                }
+        if goToContext == nil {
+            // Re-verify target app liveness and frontmost state before retrying ⇧⌘G once.
+            guard isHostAppActiveAndFrontmost(hostPID: hostPID) else {
+                JumpBarLog.pathInjector.info("Cancelled ⇧⌘G retry: user switched away from host pid=\(hostPID, privacy: .public)")
+                return .cancelled
             }
+            JumpBarLog.pathInjector.warning(
+                "GoToWindow did not appear on first ⇧⌘G (hostPID=\(hostPID, privacy: .public), dialogPID=\(dialogElementPID, privacy: .public)); retrying once"
+            )
+            Thread.sleep(forTimeInterval: Self.xpcViewBridgeSettleSeconds)
+            waitForPhysicalModifiersToClear(maxWaitSeconds: 0.10)
+
+            goToContext = triggerAndAwaitGoToSheet(
+                searchApps: searchApps,
+                hostPID: hostPID,
+                dialogElementPID: dialogElementPID,
+                waitSteps: 45 // 450ms
+            )
         }
 
         guard let context = goToContext else {
+            let focusedPID = currentSystemFocusedPID()
+            JumpBarLog.pathInjector.error(
+                "GoToWindow did not appear after retry (hostPID=\(hostPID, privacy: .public), dialogPID=\(dialogElementPID, privacy: .public), focusedPID=\(focusedPID, privacy: .public))"
+            )
             return .goToSheetDidNotAppear
         }
 
-        // 3. Inject exact UTF-8/Unicode/CJK POSIX path via AX attribute (zero clipboard, zero IME).
+        // 4. Inject exact UTF-8/Unicode/CJK POSIX path via AX attribute (zero clipboard, zero IME).
         let setErr = AXUIElementSetAttributeValue(
             context.pathField,
             kAXValueAttribute as CFString,
             path as CFTypeRef
         )
         guard setErr == .success else {
+            JumpBarLog.pathInjector.error(
+                "AXUIElementSetAttributeValue(kAXValueAttribute) failed with AXError=\(setErr.rawValue, privacy: .public); dismissing GoToWindow"
+            )
+            postKeyEvent(virtualKey: 53, flags: []) // Escape
             return .failedToSetPath
         }
 
-        // 4. Wait for GoToWindow's preview label/table to absorb the new path (~20–120ms max).
-        if let goToSheet = context.goToSheet {
-            for _ in 0..<20 {
-                Thread.sleep(forTimeInterval: 0.01)
-                if hasGoToSheetAbsorbedPath(goToSheet) {
-                    break
-                }
+        // 5. Verify PathTextField absorbed the injected path value (~10–200ms max).
+        var absorbed = false
+        for _ in 0..<20 {
+            Thread.sleep(forTimeInterval: 0.01)
+            let fieldVal = axString(context.pathField, kAXValueAttribute)
+            if DialogHeuristics.didPathFieldAbsorb(fieldValue: fieldVal, expectedPath: path) {
+                absorbed = true
+                break
             }
+        }
+        if !absorbed {
+            JumpBarLog.pathInjector.debug("PathTextField absorption poll reached ceiling before Return; proceeding after settle")
         }
         Thread.sleep(forTimeInterval: 0.035)
 
-        // 5. Confirm with a single private-state Return key event (immune to held physical modifiers).
-        // Virtual key 36 = Return
-        postKeyEvent(virtualKey: 36, flags: [])
+        // 6. Confirm with a single private-state Return key event (immune to held physical modifiers).
+        postKeyEvent(virtualKey: 36, flags: []) // Return
 
-        // 6. Verify GoToWindow dismisses cleanly (never send a blind second Return that could click Open/Save!).
-        for _ in 0..<60 {
-            Thread.sleep(forTimeInterval: 0.01)
-            if findGoToSheetAndField(appElement: appElement) == nil {
-                return .success(resolvedPath: path)
-            }
+        // 7. Verify GoToWindow dismisses cleanly using authoritative dialog window checks
+        // (never treating a single transient focused==nil read as success).
+        if awaitGoToSheetDismissal(
+            searchApps: searchApps,
+            hostPID: hostPID,
+            dialogElementPID: dialogElementPID,
+            maxSteps: 60 // 600ms
+        ) {
+            let totalMs = (CFAbsoluteTimeGetCurrent() - handoffStart) * 1000.0
+            JumpBarLog.pathInjector.info(
+                "Path injection succeeded in \(totalMs, format: .fixed(precision: 1))ms (hostPID=\(hostPID, privacy: .public), dialogPID=\(dialogElementPID, privacy: .public))"
+            )
+            return .success(resolvedPath: path)
         }
 
         // Fallback: if still open (e.g. older macOS AXComboBox), try explicit AXConfirm once.
         let confirmErr = AXUIElementPerformAction(context.pathField, kAXConfirmAction as CFString)
+        JumpBarLog.pathInjector.debug("Fallback AXConfirm returned AXError=\(confirmErr.rawValue, privacy: .public)")
         if confirmErr == .success {
-            for _ in 0..<25 {
-                Thread.sleep(forTimeInterval: 0.01)
-                if findGoToSheetAndField(appElement: appElement) == nil {
-                    return .success(resolvedPath: path)
-                }
+            if awaitGoToSheetDismissal(
+                searchApps: searchApps,
+                hostPID: hostPID,
+                dialogElementPID: dialogElementPID,
+                maxSteps: 25 // 250ms
+            ) {
+                return .success(resolvedPath: path)
             }
         }
 
+        // Confirm timed out (e.g., OpenPanel allowedContentTypes filter rejected the file):
+        // press Escape so GoToWindow is never left orphaned on screen.
+        JumpBarLog.pathInjector.warning(
+            "GoToWindow confirm timed out (hostPID=\(hostPID, privacy: .public), dialogPID=\(dialogElementPID, privacy: .public)); sending Escape cleanup"
+        )
+        postKeyEvent(virtualKey: 53, flags: []) // Escape
         return .confirmTimedOut
     }
 
+    private func isHostAppActiveAndFrontmost(hostPID: pid_t) -> Bool {
+        guard let host = NSRunningApplication(processIdentifier: hostPID), !host.isTerminated else {
+            return false
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == hostPID
+    }
+
+    private func waitForDialogFocusHandoff(
+        hostPID: pid_t,
+        dialogElementPID: pid_t,
+        selfPID: pid_t,
+        isXPC: Bool,
+        handoffStart: CFAbsoluteTime
+    ) -> Bool {
+        let sysWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sysWide, 0.12)
+
+        // Wait up to 300ms for hostPID to become frontmost (covers background Finder click-to-jump).
+        var hostFrontmost = false
+        for _ in 0..<30 {
+            guard let host = NSRunningApplication(processIdentifier: hostPID), !host.isTerminated else {
+                return false
+            }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == hostPID {
+                hostFrontmost = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        guard hostFrontmost else { return false }
+
+        // Actively wait until keyboard focus leaves JumpBar (`focusedPID != selfPID`) and settles on
+        // `dialogElementPID` (preferred for XPC) or `hostPID`.
+        var observedFocusedPID: pid_t = 0
+        var sawHostWhileExpectingXPCAt: CFAbsoluteTime?
+
+        for _ in 0..<18 { // up to 180ms
+            let focusedPID = focusedElementPID(sysWide: sysWide)
+            observedFocusedPID = focusedPID
+
+            if focusedPID == dialogElementPID && focusedPID != selfPID {
+                break
+            }
+            if focusedPID == hostPID && focusedPID != selfPID {
+                if !isXPC {
+                    break
+                }
+                // For XPC Powerbox dialogs, ViewBridge transfers focus from hostPID -> xpcPID
+                // ~20-25ms after JumpBarPanel resigns key. Give it a short window to land on xpcPID.
+                let now = CFAbsoluteTimeGetCurrent()
+                if let firstHostSeen = sawHostWhileExpectingXPCAt {
+                    if (now - firstHostSeen) >= 0.045 {
+                        break
+                    }
+                } else {
+                    sawHostWhileExpectingXPCAt = now
+                }
+            } else if focusedPID == 0 {
+                // `kAXFocusedUIElement` temporarily unreadable during ViewBridge transition;
+                // wait at least the settle window before proceeding.
+                if (CFAbsoluteTimeGetCurrent() - handoffStart) >= 0.045 {
+                    break
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+
+        // Enforce empirical ViewBridge settle floor (>= 35ms) whenever dialog lives in XPC service.
+        if isXPC {
+            let elapsed = CFAbsoluteTimeGetCurrent() - handoffStart
+            let remaining = Self.xpcViewBridgeSettleSeconds - elapsed
+            if remaining > 0 {
+                Thread.sleep(forTimeInterval: remaining)
+            }
+        }
+
+        let handoffMs = (CFAbsoluteTimeGetCurrent() - handoffStart) * 1000.0
+        JumpBarLog.pathInjector.debug(
+            "Focus handoff finished in \(handoffMs, format: .fixed(precision: 1))ms (isXPC=\(isXPC, privacy: .public), hostPID=\(hostPID, privacy: .public), dialogPID=\(dialogElementPID, privacy: .public), focusedPID=\(observedFocusedPID, privacy: .public))"
+        )
+        return isHostAppActiveAndFrontmost(hostPID: hostPID)
+    }
+
+    private func triggerAndAwaitGoToSheet(
+        searchApps: [AXUIElement],
+        hostPID: pid_t,
+        dialogElementPID: pid_t,
+        waitSteps: Int
+    ) -> GoToContext? {
+        // Virtual key 5 = ANSI 'G'
+        postKeyEvent(virtualKey: 5, flags: [.maskCommand, .maskShift])
+
+        for _ in 0..<waitSteps {
+            Thread.sleep(forTimeInterval: 0.01)
+            if let found = findGoToSheetAndField(searchApps: searchApps) {
+                return found
+            }
+        }
+        return nil
+    }
+
     private func waitForPhysicalModifiersToClear(maxWaitSeconds: TimeInterval) {
-        let conflictingMask: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
-        let steps = Int(maxWaitSeconds / 0.01)
+        let steps = max(1, Int(maxWaitSeconds / 0.01))
         for _ in 0..<steps {
             let current = CGEventSource.flagsState(.hidSystemState)
-            if current.intersection(conflictingMask).isEmpty {
+            if DialogHeuristics.arePhysicalModifiersClear(current) {
                 return
             }
             Thread.sleep(forTimeInterval: 0.01)
         }
     }
 
-    // MARK: - AX Go-To Sheet Lookup
+    private func makeSearchAppElements(hostPID: pid_t, dialogElementPID: pid_t) -> [AXUIElement] {
+        var elements: [AXUIElement] = []
+        if dialogElementPID > 0 && dialogElementPID != hostPID {
+            let xpcApp = AXUIElementCreateApplication(dialogElementPID)
+            AXUIElementSetMessagingTimeout(xpcApp, 0.20)
+            elements.append(xpcApp)
+        }
+        let hostApp = AXUIElementCreateApplication(hostPID)
+        AXUIElementSetMessagingTimeout(hostApp, 0.20)
+        elements.append(hostApp)
+        return elements
+    }
+
+    // MARK: - AX Go-To Sheet Lookup & Confirm Verification
 
     private struct GoToContext {
         let goToSheet: AXUIElement?
         let pathField: AXUIElement
     }
 
-    private func findGoToSheetAndField(appElement: AXUIElement) -> GoToContext? {
-        if let windows = axAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement] {
-            for window in windows {
-                if let sheet = findGoToSheet(in: window, depth: 0) {
-                    if let field = findPathField(in: sheet, depth: 0, insideGoToSheet: true) {
+    private enum GoToPresenceState {
+        case stillOpen
+        case confirmedGone
+        case indeterminateAXError
+    }
+
+    private func awaitGoToSheetDismissal(
+        searchApps: [AXUIElement],
+        hostPID: pid_t,
+        dialogElementPID: pid_t,
+        maxSteps: Int
+    ) -> Bool {
+        let sysWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sysWide, 0.15)
+        var consecutiveGone = 0
+
+        for _ in 0..<maxSteps {
+            Thread.sleep(forTimeInterval: 0.01)
+            let state = checkGoToSheetPresence(
+                searchApps: searchApps,
+                sysWide: sysWide,
+                hostPID: hostPID,
+                dialogElementPID: dialogElementPID
+            )
+            switch state {
+            case .confirmedGone:
+                consecutiveGone += 1
+                if consecutiveGone >= 2 {
+                    return true
+                }
+            case .stillOpen, .indeterminateAXError:
+                consecutiveGone = 0
+            }
+        }
+        return false
+    }
+
+    private func checkGoToSheetPresence(
+        searchApps: [AXUIElement],
+        sysWide: AXUIElement,
+        hostPID: pid_t,
+        dialogElementPID: pid_t
+    ) -> GoToPresenceState {
+        var primaryWindowQuerySucceeded = false
+        var anyWindowQuerySucceeded = false
+
+        for (index, appElement) in searchApps.enumerated() {
+            var value: CFTypeRef?
+            let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value)
+            if err == .success, let windows = value as? [AXUIElement] {
+                anyWindowQuerySucceeded = true
+                if index == 0 {
+                    primaryWindowQuerySucceeded = true
+                }
+                for window in windows {
+                    if findGoToSheet(in: window, depth: 0) != nil {
+                        return .stillOpen
+                    }
+                }
+            }
+        }
+
+        // Also inspect system-wide focused element: if it's still inside GoToWindow, sheet is open.
+        if let focusedRef = axAttribute(sysWide, kAXFocusedUIElementAttribute) {
+            let focused = focusedRef as! AXUIElement
+            if isElementInsideGoToSheet(focused) {
+                return .stillOpen
+            }
+            var focusedPID: pid_t = 0
+            AXUIElementGetPid(focused, &focusedPID)
+            if anyWindowQuerySucceeded && (focusedPID == dialogElementPID || focusedPID == hostPID) {
+                return .confirmedGone
+            }
+        }
+
+        // Never treat a transient AX failure / nil focused element as dismissal when primary
+        // dialog windows could not be read.
+        if primaryWindowQuerySucceeded {
+            return .confirmedGone
+        }
+        return .indeterminateAXError
+    }
+
+    private func findGoToSheetAndField(searchApps: [AXUIElement]) -> GoToContext? {
+        for appElement in searchApps {
+            if let windows = axAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement] {
+                for window in windows {
+                    if let sheet = findGoToSheet(in: window, depth: 0),
+                       let field = findPathField(in: sheet, depth: 0, insideGoToSheet: true) {
                         return GoToContext(goToSheet: sheet, pathField: field)
                     }
                 }
@@ -239,7 +530,7 @@ final class PathInjector: @unchecked Sendable {
             var parentSheet: AXUIElement?
             var cursor: AXUIElement? = focused
             var insideGoTo = false
-            for _ in 0..<6 {
+            for _ in 0..<8 {
                 guard let cur = cursor else { break }
                 let curID = axString(cur, kAXIdentifierAttribute) ?? ""
                 let curTitle = axString(cur, kAXTitleAttribute) ?? ""
@@ -259,9 +550,30 @@ final class PathInjector: @unchecked Sendable {
             ) {
                 return GoToContext(goToSheet: parentSheet, pathField: focused)
             }
+
+            // If focus landed on an autocomplete suggestion row inside GoToWindow, walk down
+            // from the enclosing GoToSheet to recover `PathTextField`.
+            if let parentSheet,
+               let field = findPathField(in: parentSheet, depth: 0, insideGoToSheet: true) {
+                return GoToContext(goToSheet: parentSheet, pathField: field)
+            }
         }
 
         return nil
+    }
+
+    private func isElementInsideGoToSheet(_ element: AXUIElement) -> Bool {
+        var cursor: AXUIElement? = element
+        for _ in 0..<8 {
+            guard let cur = cursor else { break }
+            let id = axString(cur, kAXIdentifierAttribute) ?? ""
+            let title = axString(cur, kAXTitleAttribute) ?? ""
+            if DialogHeuristics.isGoToSheet(identifier: id, title: title) || id == "PathTextField" {
+                return true
+            }
+            cursor = axAttribute(cur, kAXParentAttribute).map { $0 as! AXUIElement }
+        }
+        return false
     }
 
     private func findGoToSheet(in element: AXUIElement, depth: Int) -> AXUIElement? {
@@ -307,18 +619,21 @@ final class PathInjector: @unchecked Sendable {
         return nil
     }
 
-    private func hasGoToSheetAbsorbedPath(_ goToSheet: AXUIElement) -> Bool {
-        guard let children = axAttribute(goToSheet, kAXChildrenAttribute) as? [AXUIElement] else {
-            return false
-        }
-        return children.contains { child in
-            axString(child, kAXRoleAttribute) == kAXStaticTextRole &&
-            (axString(child, kAXValueAttribute) ?? "").contains("/")
-        }
+    private func focusedElementPID(sysWide: AXUIElement) -> pid_t {
+        guard let focusedRef = axAttribute(sysWide, kAXFocusedUIElementAttribute) else { return 0 }
+        var pid: pid_t = 0
+        AXUIElementGetPid(focusedRef as! AXUIElement, &pid)
+        return pid
+    }
+
+    private func currentSystemFocusedPID() -> pid_t {
+        let sysWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sysWide, 0.12)
+        return focusedElementPID(sysWide: sysWide)
     }
 
     private func postKeyEvent(virtualKey: CGKeyCode, flags: CGEventFlags) {
-        // `.privateState` isolates synthetic events from physical HID modifiers (P1-5).
+        // `.privateState` isolates synthetic events from physical HID modifiers.
         let source = CGEventSource(stateID: .privateState)
         guard
             let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),

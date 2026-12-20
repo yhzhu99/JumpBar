@@ -144,7 +144,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
 
     /// Docks or updates the panel cleanly against the active file dialog without stealing focus.
     func showOrUpdate(for dialog: ActiveDialogSnapshot) {
-        let isNewDialog = (activeDialog?.hostPID != dialog.hostPID || activeDialog?.dialogKind != dialog.dialogKind)
+        let isNewDialog = !(activeDialog?.representsSameDialog(as: dialog) ?? false)
         activeDialog = dialog
 
         let cfg = configStore.config
@@ -210,10 +210,13 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         compactBar.showTransientStatus(message, isWarning: isWarning)
     }
 
-    func collapseAndReturnFocusToDialog() {
+    /// Collapses the expanded results popover and resigns key focus right before `PathInjector`
+    /// runs, leaving focus restoration centralized in `PathInjector` (zero double-activate churn).
+    func collapseForJump() {
         isExpanded = false
         filterMode = .all
         currentQuery = ""
+        searchGeneration &+= 1
         compactBar.setQueryText("", notifyDelegate: false)
         compactBar.setExpanded(false, filterMode: .all)
         compactBar.setSearchFocused(false)
@@ -221,7 +224,16 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
 
         if let dialog = activeDialog {
             relayoutForCurrentDialog(dialog)
+        }
+        if panel.isKeyWindow {
             panel.resignKey()
+        }
+    }
+
+    func collapseAndReturnFocusToDialog() {
+        collapseForJump()
+        if let dialog = activeDialog,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != dialog.hostPID {
             NSRunningApplication(processIdentifier: dialog.hostPID)?.activate(options: [.activateAllWindows])
         }
     }
@@ -640,19 +652,19 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
                 compactBar.showTransientStatus("Item does not exist", isWarning: true)
                 return
             }
-            collapseAndReturnFocusToDialog()
+            collapseForJump()
             onJumpRequested?(selected, dialog, false)
             return
         }
         if let direct = PathUtilities.resolveDirectPath(currentQuery),
-           direct.existsAsDirectory || direct.existsAsFile {
+           direct.existsAsDirectory || direct.existsAsFile || direct.isIndeterminate {
             let directItem = DirectoryItem(
                 path: direct.path,
-                isDirectory: direct.existsAsDirectory,
+                isDirectory: direct.existsAsFile ? false : true,
                 source: .directPath,
                 exists: true
             )
-            collapseAndReturnFocusToDialog()
+            collapseForJump()
             onJumpRequested?(directItem, dialog, false)
         } else if !currentQuery.isEmpty {
             compactBar.showTransientStatus("No matching file or folder", isWarning: true)
@@ -666,19 +678,19 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
                 compactBar.showTransientStatus("Item does not exist", isWarning: true)
                 return
             }
-            collapseAndReturnFocusToDialog()
+            collapseForJump()
             onJumpRequested?(selected, dialog, true)
             return
         }
         if let direct = PathUtilities.resolveDirectPath(currentQuery),
-           direct.existsAsDirectory || direct.existsAsFile {
+           direct.existsAsDirectory || direct.existsAsFile || direct.isIndeterminate {
             let directItem = DirectoryItem(
                 path: direct.path,
-                isDirectory: direct.existsAsDirectory,
+                isDirectory: direct.existsAsFile ? false : true,
                 source: .directPath,
                 exists: true
             )
-            collapseAndReturnFocusToDialog()
+            collapseForJump()
             onJumpRequested?(directItem, dialog, true)
         }
     }
@@ -701,8 +713,12 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         } else if isExpanded {
             collapseAndReturnFocusToDialog()
         } else if let dialog = activeDialog {
-            panel.resignKey()
-            NSRunningApplication(processIdentifier: dialog.hostPID)?.activate(options: [.activateAllWindows])
+            if panel.isKeyWindow {
+                panel.resignKey()
+            }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != dialog.hostPID {
+                NSRunningApplication(processIdentifier: dialog.hostPID)?.activate(options: [.activateAllWindows])
+            }
         }
     }
 
@@ -712,7 +728,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
             recomputeResults()
         }
         guard let item = resultsView.item(forQuickSlot: slotIndex), item.exists else { return }
-        collapseAndReturnFocusToDialog()
+        collapseForJump()
         onJumpRequested?(item, dialog, false)
     }
 
@@ -728,7 +744,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
     func compactBarDidClickFinderChip(path: String) {
         guard let dialog = activeDialog else { return }
         let folderItem = DirectoryItem(path: path, isDirectory: true, source: .finder)
-        collapseAndReturnFocusToDialog()
+        collapseForJump()
         onJumpRequested?(folderItem, dialog, false)
     }
 
@@ -760,7 +776,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
             compactBar.showTransientStatus("Item does not exist", isWarning: true)
             return
         }
-        collapseAndReturnFocusToDialog()
+        collapseForJump()
         onJumpRequested?(item, dialog, false)
     }
 
@@ -770,7 +786,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
             compactBar.showTransientStatus("Item does not exist", isWarning: true)
             return
         }
-        collapseAndReturnFocusToDialog()
+        collapseForJump()
         onJumpRequested?(item, dialog, true)
     }
 
