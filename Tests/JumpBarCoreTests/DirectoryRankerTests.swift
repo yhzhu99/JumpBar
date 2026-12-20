@@ -145,4 +145,119 @@ struct DirectoryRankerTests {
         #expect(sections.first?.items.first?.source == .tinycast)
         #expect(elapsedMs < 100.0)
     }
+
+    /// Helper to build a `TinycastIndexSnapshot` containing directories and files for unit testing.
+    private func makeSnapshot(
+        home: String = "/Users/alice",
+        dirs: [String],
+        files: [(dirIndex: Int, name: String)]
+    ) -> TinycastIndexSnapshot {
+        let indexedDirs = dirs.map { IndexedDirectory(path: $0, canonicalPath: $0, homeDirectory: home) }
+        var arena: [UInt8] = []
+        var indexedFiles: [IndexedFile] = []
+        for (dirIdx, fileName) in files {
+            let offset = Int32(arena.count)
+            for byte in fileName.utf8 {
+                arena.append((byte >= 65 && byte <= 90) ? (byte &+ 32) : byte)
+            }
+            let length = Int32(arena.count) - offset
+            indexedFiles.append(
+                IndexedFile(
+                    parentDirIndex: Int32(dirIdx),
+                    name: fileName,
+                    lowerNameOffset: offset,
+                    lowerNameLength: length
+                )
+            )
+        }
+        return TinycastIndexSnapshot(directories: indexedDirs, files: indexedFiles, fileLowerNameArena: arena)
+    }
+
+    @Test("Ranks exact filename matches, folder tie-breaks, slash path-fragments, multi-token, and CJK files")
+    func unifiedFilesAndFoldersRanking() {
+        let snap = makeSnapshot(
+            dirs: [
+                "/Users/alice/Documents",
+                "/Users/alice/Documents/Invoices",
+                "/Users/alice/projects/JumpBar",
+                "/Users/alice/projects/JumpBar/docs",
+                "/Users/alice/Desktop/Submissions"
+            ],
+            files: [
+                (1, "invoice.pdf"),
+                (1, "invoice-2026-draft.docx"),
+                (2, "README.md"),
+                (2, "JumpBar"), // Same basename as folder JumpBar to test folder tie-break
+                (3, "architecture.md"),
+                (4, "实验报告.pdf")
+            ]
+        )
+
+        // 1. Exact filename query puts the exact file #1 with isDirectory == false
+        let pdfResults = DirectoryRanker.rank(
+            context: RankingContext(query: "invoice.pdf", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(pdfResults.first?.name == "invoice.pdf")
+        #expect(pdfResults.first?.isDirectory == false)
+        #expect(pdfResults.first?.fileExtension == "pdf")
+        #expect(pdfResults.first?.enclosingDirectoryPath == "/Users/alice/Documents/Invoices")
+
+        // 2. Folder tie-break when folder and file share identical basename
+        let tieResults = DirectoryRanker.rank(
+            context: RankingContext(query: "JumpBar", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(tieResults.first?.name == "JumpBar")
+        #expect(tieResults.first?.isDirectory == true)
+
+        // 3. Slash path-segment query (`docs/arch`) matches `docs/architecture.md`
+        let slashResults = DirectoryRanker.rank(
+            context: RankingContext(query: "docs/arch", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(slashResults.first?.name == "architecture.md")
+        #expect(slashResults.first?.path == "/Users/alice/projects/JumpBar/docs/architecture.md")
+
+        // 4. Multi-token query (`jumpbar readme`) matches parent path + filename
+        let multiResults = DirectoryRanker.rank(
+            context: RankingContext(query: "jumpbar readme", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(multiResults.first?.name == "README.md")
+        #expect(multiResults.first?.displayParentPath == "~/projects/JumpBar")
+
+        // 5. CJK filename query (`实验报告`) matches file cleanly
+        let cjkResults = DirectoryRanker.rank(
+            context: RankingContext(query: "实验报告", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(cjkResults.first?.name == "实验报告.pdf")
+        #expect(cjkResults.first?.isDirectory == false)
+
+        // 6. Empty query stays clean folders-only (never dumps cold Tinycast files)
+        let emptyResults = DirectoryRanker.rank(
+            context: RankingContext(query: "", tinycastIndex: snap, homeDirectory: "/Users/alice")
+        ).flatMap(\.items)
+        #expect(emptyResults.allSatisfy { $0.isDirectory })
+    }
+
+    @Test("Direct path resolution supports both files and directories with completions")
+    func directPathSupportsFilesAndDirectories() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jumpbar-direct-file-\(UUID().uuidString)", isDirectory: true)
+        let subDir = tmpDir.appendingPathComponent("SubFolder", isDirectory: true)
+        let pdfFile = tmpDir.appendingPathComponent("report.pdf")
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try Data("pdf".utf8).write(to: pdfFile)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Direct path to existing regular file
+        let fileCtx = RankingContext(query: pdfFile.path)
+        let fileItems = DirectoryRanker.rank(context: fileCtx).flatMap(\.items)
+        #expect(fileItems.first?.path == pdfFile.path)
+        #expect(fileItems.first?.isDirectory == false)
+        #expect(fileItems.first?.exists == true)
+
+        // Directory listing includes both subdirectory and matching file completions
+        let dirCtx = RankingContext(query: tmpDir.path + "/")
+        let dirItems = DirectoryRanker.rank(context: dirCtx).flatMap(\.items)
+        #expect(dirItems.contains(where: { $0.name == "SubFolder" && $0.isDirectory }))
+        #expect(dirItems.contains(where: { $0.name == "report.pdf" && !$0.isDirectory }))
+    }
 }

@@ -160,14 +160,16 @@ struct TinycastIndexReaderTests {
         return out
     }
 
-    @Test("Parses valid multi-root tree, skips files, handles spaces and Unicode")
+    @Test("Parses valid multi-root tree with both directories and files, handling spaces and Unicode")
     func parsesValidSyntheticIndex() throws {
         let data = buildIndexData(roots: [
             SyntheticNode(name: "/Users/alice/Desktop", isDir: true, children: [
                 SyntheticNode(name: "notes.txt", isDir: false),
                 SyntheticNode(name: "Project Alpha", isDir: true, children: [
                     SyntheticNode(name: "README.md", isDir: false),
-                    SyntheticNode(name: "测试目录", isDir: true)
+                    SyntheticNode(name: "测试目录", isDir: true, children: [
+                        SyntheticNode(name: "实验报告.pdf", isDir: false)
+                    ])
                 ])
             ]),
             SyntheticNode(name: "/Volumes/SSD/projects", isDir: true, children: [
@@ -178,13 +180,16 @@ struct TinycastIndexReaderTests {
             ])
         ])
 
-        let parsed = try TinycastIndexReader.parseDirectories(from: data, homeDirectory: "/Users/alice")
+        let parsed = try TinycastIndexReader.parseIndex(from: data, homeDirectory: "/Users/alice")
         #expect(parsed.header.version == 2)
         #expect(parsed.header.rootCount == 2)
         #expect(parsed.header.directoryCount == 6)
+        #expect(parsed.header.nodeCount == 10)
+        #expect(parsed.directories.count == 6)
+        #expect(parsed.files.count == 4)
 
-        let paths = Set(parsed.directories.map(\.path))
-        #expect(paths == Set([
+        let dirPaths = Set(parsed.directories.map(\.path))
+        #expect(dirPaths == Set([
             "/Users/alice/Desktop",
             "/Users/alice/Desktop/Project Alpha",
             "/Users/alice/Desktop/Project Alpha/测试目录",
@@ -192,11 +197,22 @@ struct TinycastIndexReaderTests {
             "/Volumes/SSD/projects/JumpBar",
             "/Volumes/SSD/projects/JumpBar/Sources"
         ]))
-        #expect(!paths.contains(where: { $0.hasSuffix(".txt") || $0.hasSuffix(".md") || $0.hasSuffix(".swift") }))
+
+        let filePaths = Set(parsed.files.map { parsed.index.fullPath(for: $0) })
+        #expect(filePaths == Set([
+            "/Users/alice/Desktop/notes.txt",
+            "/Users/alice/Desktop/Project Alpha/README.md",
+            "/Users/alice/Desktop/Project Alpha/测试目录/实验报告.pdf",
+            "/Volumes/SSD/projects/JumpBar/Package.swift"
+        ]))
 
         let alpha = parsed.directories.first { $0.name == "Project Alpha" }
         #expect(alpha?.displayPath == "~/Desktop/Project Alpha")
         #expect(alpha?.displayParentPath == "~/Desktop")
+
+        let report = try #require(parsed.files.first { $0.name == "实验报告.pdf" })
+        #expect(parsed.index.displayPath(for: report) == "~/Desktop/Project Alpha/测试目录/实验报告.pdf")
+        #expect(parsed.directories[Int(report.parentDirIndex)].displayPath == "~/Desktop/Project Alpha/测试目录")
     }
 
     @Test("Handles > 64 nodes spanning multiple bitset words with rank table")
@@ -216,9 +232,11 @@ struct TinycastIndexReaderTests {
             SyntheticNode(name: "/Users/alice/Work", isDir: true, children: children)
         ])
 
-        let parsed = try TinycastIndexReader.parseDirectories(from: data, homeDirectory: "/Users/alice")
+        let parsed = try TinycastIndexReader.parseIndex(from: data, homeDirectory: "/Users/alice")
         #expect(parsed.directories.count == 101)
+        #expect(parsed.files.count == 150)
         #expect(parsed.directories.contains(where: { $0.path == "/Users/alice/Work/dir-147/nested-147" }))
+        #expect(parsed.files.contains(where: { parsed.index.fullPath(for: $0) == "/Users/alice/Work/dir-147/file-147.txt" }))
     }
 
     @Test("Rejects invalid magic, tiny files, unsupported version, and truncated sections")
@@ -325,10 +343,11 @@ struct TinycastIndexReaderTests {
 
         let finalSnap = store.snapshot()
         #expect(finalSnap.status == .disabled(indexPath: indexURL.path))
-        #expect(finalSnap.directories.isEmpty)
+        #expect(finalSnap.index.directories.isEmpty)
+        #expect(finalSnap.index.files.isEmpty)
     }
 
-    @Test("TinycastIndexStore lazily reloads on mtime/size change and reports missing file cleanly")
+    @Test("TinycastIndexStore lazily reloads on mtime/size change and reports folder + file counts cleanly")
     func storeLazyReload() throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("jumpbar-tc-test-\(UUID().uuidString)", isDirectory: true)
@@ -345,41 +364,54 @@ struct TinycastIndexReaderTests {
 
         let s0 = store.refreshIfNeeded()
         #expect(s0 == .notFound(expectedPath: indexURL.path))
-        #expect(store.snapshot().directories.isEmpty)
+        #expect(store.snapshot().index.isEmpty)
 
-        let d1 = buildIndexData(roots: [SyntheticNode(name: "/Users/alice/First", isDir: true)])
+        let d1 = buildIndexData(roots: [
+            SyntheticNode(name: "/Users/alice/First", isDir: true, children: [
+                SyntheticNode(name: "alpha.pdf", isDir: false)
+            ])
+        ])
         try d1.write(to: indexURL)
         let s1 = store.refreshIfNeeded()
         #expect(s1.isConnected)
         #expect(s1.directoryCount == 1)
-        #expect(store.snapshot().directories.map(\.name) == ["First"])
+        #expect(s1.fileCount == 1)
+        #expect(s1.totalCount == 2)
+        #expect(store.snapshot().index.directories.map(\.name) == ["First"])
+        #expect(store.snapshot().index.files.map(\.name) == ["alpha.pdf"])
 
         let d2 = buildIndexData(roots: [
             SyntheticNode(name: "/Users/alice/First", isDir: true, children: [
-                SyntheticNode(name: "Second", isDir: true)
+                SyntheticNode(name: "Second", isDir: true),
+                SyntheticNode(name: "alpha.pdf", isDir: false),
+                SyntheticNode(name: "beta.md", isDir: false)
             ])
         ])
         try d2.write(to: indexURL)
         let s2 = store.refreshIfNeeded()
         #expect(s2.isConnected)
         #expect(s2.directoryCount == 2)
-        #expect(Set(store.snapshot().directories.map(\.name)) == Set(["First", "Second"]))
+        #expect(s2.fileCount == 2)
+        #expect(Set(store.snapshot().index.directories.map(\.name)) == Set(["First", "Second"]))
+        #expect(Set(store.snapshot().index.files.map(\.name)) == Set(["alpha.pdf", "beta.md"]))
 
         store.configure(enabled: false, indexPath: indexURL.path)
         let s3 = store.refreshIfNeeded()
         #expect(s3 == .disabled(indexPath: indexURL.path))
-        #expect(store.snapshot().directories.isEmpty)
+        #expect(store.snapshot().index.isEmpty)
     }
 
-    @Test("Reads local machine Tinycast index.bin cleanly when present")
+    @Test("Reads local machine Tinycast index.bin with both folders and files when present")
     func readsLocalTinycastIndexIfPresent() throws {
         let defaultPath = JumpBarConfig.defaultTinycastIndexPath
         guard FileManager.default.fileExists(atPath: defaultPath) else { return }
 
         let data = try Data(contentsOf: URL(fileURLWithPath: defaultPath), options: [.mappedIfSafe])
-        let parsed = try TinycastIndexReader.parseDirectories(from: data)
+        let parsed = try TinycastIndexReader.parseIndex(from: data)
         #expect(parsed.header.version == 2)
         #expect(parsed.directories.count == parsed.header.directoryCount)
+        #expect(parsed.directories.count + parsed.files.count == parsed.header.nodeCount)
         #expect(parsed.directories.count > 0)
+        #expect(parsed.files.count > 0)
     }
 }

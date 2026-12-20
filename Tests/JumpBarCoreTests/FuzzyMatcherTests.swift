@@ -54,6 +54,28 @@ struct FuzzyMatcherTests {
         #expect(miss == nil)
     }
 
+    @Test("Exact basename matches always outrank longer substring matches even for long filenames")
+    func exactMatchBeatsLongerSubstring() throws {
+        let exact = try #require(FuzzyMatcher.match(
+            query: "readme.md",
+            name: "README.md",
+            displayPath: "~/projects/JumpBar/README.md"
+        ))
+        let longerPrefix = try #require(FuzzyMatcher.match(
+            query: "readme.md",
+            name: "TRANSCRIBE_README.md",
+            displayPath: "~/projects/JumpBar/TRANSCRIBE_README.md"
+        ))
+        let longerSuffix = try #require(FuzzyMatcher.match(
+            query: "readme.md",
+            name: "README_zh.md",
+            displayPath: "~/projects/JumpBar/README_zh.md"
+        ))
+        #expect(exact.score > longerPrefix.score)
+        #expect(exact.score > longerSuffix.score)
+        #expect(exact.matchedNameIndices == Array(0..<9))
+    }
+
     @Test("Returns nil when subsequence does not exist")
     func nonMatchingReturnsNil() {
         #expect(FuzzyMatcher.match(query: "xyz", name: "Desktop", displayPath: "~/Desktop") == nil)

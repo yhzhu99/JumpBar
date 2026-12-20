@@ -46,6 +46,66 @@ struct CoreSubsystemsTests {
         #expect(DialogHeuristics.isGoToPathField(role: "AXTextField", identifier: "PathTextField", insideGoToSheet: true))
         #expect(!DialogHeuristics.isGoToPathField(role: "AXTextField", identifier: "saveAsNameTextField", insideGoToSheet: true))
         #expect(!DialogHeuristics.isGoToPathField(role: "AXTextField", subrole: "AXSearchField", identifier: "Search", insideGoToSheet: true))
+
+        // OKButton title disambiguates Save/Export vs Open/Choose dialogs
+        let exportPanel = AXDialogCandidate(
+            role: "AXSheet",
+            identifier: "open-panel",
+            okButtonTitle: "Export",
+            childIdentifiers: ["where popup", "OKButton", "CancelButton"],
+            hostBundleIdentifier: "com.apple.Preview"
+        )
+        #expect(DialogHeuristics.classify(exportPanel) == .savePanel)
+
+        let xpcOpen = AXDialogCandidate(
+            role: "AXWindow",
+            okButtonTitle: "Open",
+            childIdentifiers: ["where popup", "OKButton", "CancelButton"],
+            hostBundleIdentifier: "com.tencent.xinWeChat",
+            isXPCFilePanelProcess: true
+        )
+        #expect(DialogHeuristics.classify(xpcOpen) == .openPanel)
+    }
+
+    @Test("Resolves jump targets for folders, Open-dialog file selection, Save-dialog enclosing folder, and Option+Return")
+    func jumpTargetResolution() {
+        let folder = DirectoryItem(
+            path: "/Users/alice/Documents/Papers",
+            isDirectory: true,
+            source: .tinycast
+        )
+        let file = DirectoryItem(
+            path: "/Users/alice/Documents/Papers/draft.pdf",
+            isDirectory: false,
+            source: .tinycast
+        )
+
+        // 1. Folder in Open or Save always jumps into the folder itself
+        let openFolder = DialogHeuristics.resolveJumpTarget(for: folder, in: .openPanel)
+        #expect(openFolder.injectionPath == "/Users/alice/Documents/Papers")
+        #expect(openFolder.historyDirectoryPath == "/Users/alice/Documents/Papers")
+        #expect(openFolder.isFileSelection == false)
+
+        // 2. File in Open dialog injects full file path (selecting the file) and records parent folder in history
+        let openFile = DialogHeuristics.resolveJumpTarget(for: file, in: .openPanel)
+        #expect(openFile.injectionPath == "/Users/alice/Documents/Papers/draft.pdf")
+        #expect(openFile.historyDirectoryPath == "/Users/alice/Documents/Papers")
+        #expect(openFile.isFileSelection == true)
+        #expect(openFile.toastMessage == "Selected draft.pdf")
+
+        // 3. File in Save dialog injects enclosing folder so Save As filename stays untouched
+        let saveFile = DialogHeuristics.resolveJumpTarget(for: file, in: .savePanel)
+        #expect(saveFile.injectionPath == "/Users/alice/Documents/Papers")
+        #expect(saveFile.historyDirectoryPath == "/Users/alice/Documents/Papers")
+        #expect(saveFile.isFileSelection == false)
+        #expect(saveFile.toastMessage == "Switched to Papers")
+
+        // 4. Option+Return / Enclosing-folder button on a file in Open dialog jumps to enclosing folder
+        let optOpenFile = DialogHeuristics.resolveJumpTarget(for: file, in: .openPanel, forceEnclosingFolder: true)
+        #expect(optOpenFile.injectionPath == "/Users/alice/Documents/Papers")
+        #expect(optOpenFile.historyDirectoryPath == "/Users/alice/Documents/Papers")
+        #expect(optOpenFile.isFileSelection == false)
+        #expect(optOpenFile.toastMessage == "Opened folder Papers")
     }
 
     @Test("XPC z-order attribution handles standalone OpenPanel, attached sheets, background panels, and JumpBar key state")
