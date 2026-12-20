@@ -28,19 +28,27 @@ extendedKeyUsage = critical, codeSigning
 subjectKeyIdentifier = hash
 EOF
 
-openssl req -x509 -newkey rsa:2048 -nodes \
+if ! openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "$TMP_DIR/key.pem" \
     -out "$TMP_DIR/cert.pem" \
     -days 3650 \
     -config "$TMP_DIR/cert.cfg" \
-    >/dev/null 2>&1
+    >"$TMP_DIR/openssl.log" 2>&1; then
+    echo "Error: Failed to generate self-signed code signing certificate:" >&2
+    cat "$TMP_DIR/openssl.log" >&2
+    exit 1
+fi
 
 PKCS12_ARGS=(-export -inkey "$TMP_DIR/key.pem" -in "$TMP_DIR/cert.pem" -out "$TMP_DIR/identity.p12" -passout pass:jumpbar-local)
 if openssl version 2>/dev/null | grep -q '^OpenSSL 3'; then
     PKCS12_ARGS+=(-legacy)
 fi
 
-openssl pkcs12 "${PKCS12_ARGS[@]}" >/dev/null 2>&1
+if ! openssl pkcs12 "${PKCS12_ARGS[@]}" >"$TMP_DIR/openssl.log" 2>&1; then
+    echo "Error: Failed to export PKCS#12 code signing bundle:" >&2
+    cat "$TMP_DIR/openssl.log" >&2
+    exit 1
+fi
 
 security import "$TMP_DIR/identity.p12" \
     -k "$KEYCHAIN" \
