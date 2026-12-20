@@ -7,6 +7,7 @@ import JumpBarCore
 final class StatusBarController: NSObject, NSMenuDelegate {
     var onTogglePaused: (() -> Void)?
     var onReloadTinycast: (() -> Void)?
+    var onFinderAutomationAction: (() -> Void)?
     var onIgnoreApp: ((String, String) -> Void)?
     var onOpenOnboarding: (() -> Void)?
     var onOpenPreferences: (() -> Void)?
@@ -15,13 +16,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let tinycastStatusProvider: () -> TinycastIndexStatus
+    private let finderStatusProvider: () -> FinderAutomationStatus
+    private let refreshFinderStatus: @Sendable () async -> FinderAutomationStatus
+    private let hotkeyErrorProvider: () -> String?
 
     private var isPaused: Bool = false
     private var tinycastStatus: TinycastIndexStatus
+    private var finderStatus: FinderAutomationStatus
+    private var hotkeyErrorMessage: String?
     private var lastNonSelfApp: (bundleID: String, name: String)?
 
     private let statusHeaderItem = NSMenuItem(title: "JumpBar — Active", action: nil, keyEquivalent: "")
     private let tinycastInfoItem = NSMenuItem(title: "Tinycast Index: Checking…", action: nil, keyEquivalent: "")
+    private let finderAutomationItem = NSMenuItem(title: "Finder Automation: Checking…", action: #selector(handleFinderAutomationAction), keyEquivalent: "")
+    private let hotkeyWarningItem = NSMenuItem(title: "", action: #selector(handleOpenPreferences), keyEquivalent: "")
     private let pauseResumeItem = NSMenuItem(title: "Pause JumpBar", action: #selector(handlePauseResume), keyEquivalent: "")
     private let reloadTinycastItem = NSMenuItem(title: "Reload Tinycast Index", action: #selector(handleReloadTinycast), keyEquivalent: "")
     private let ignoreAppItem = NSMenuItem(title: "Ignore Current App", action: #selector(handleIgnoreCurrentApp), keyEquivalent: "")
@@ -29,9 +37,19 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let preferencesItem = NSMenuItem(title: "Preferences…", action: #selector(handleOpenPreferences), keyEquivalent: ",")
     private let quitItem = NSMenuItem(title: "Quit JumpBar", action: #selector(handleQuit), keyEquivalent: "q")
 
-    init(tinycastStatusProvider: @escaping () -> TinycastIndexStatus) {
+    init(
+        tinycastStatusProvider: @escaping () -> TinycastIndexStatus,
+        finderStatusProvider: @escaping () -> FinderAutomationStatus,
+        refreshFinderStatus: @escaping @Sendable () async -> FinderAutomationStatus,
+        hotkeyErrorProvider: @escaping () -> String?
+    ) {
         self.tinycastStatusProvider = tinycastStatusProvider
+        self.finderStatusProvider = finderStatusProvider
+        self.refreshFinderStatus = refreshFinderStatus
+        self.hotkeyErrorProvider = hotkeyErrorProvider
         self.tinycastStatus = tinycastStatusProvider()
+        self.finderStatus = finderStatusProvider()
+        self.hotkeyErrorMessage = hotkeyErrorProvider()
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
 
@@ -40,9 +58,18 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         statusItem.menu = menu
     }
 
-    func updateState(isPaused: Bool, tinycastStatus: TinycastIndexStatus) {
+    func updateState(
+        isPaused: Bool,
+        tinycastStatus: TinycastIndexStatus,
+        finderStatus: FinderAutomationStatus? = nil,
+        hotkeyErrorMessage: String? = nil
+    ) {
         self.isPaused = isPaused
         self.tinycastStatus = tinycastStatus
+        if let finderStatus {
+            self.finderStatus = finderStatus
+        }
+        self.hotkeyErrorMessage = hotkeyErrorMessage ?? hotkeyErrorProvider()
         configureButtonIcon(paused: isPaused)
         refreshMenuItems()
     }
@@ -57,13 +84,25 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         statusHeaderItem.isEnabled = false
         tinycastInfoItem.isEnabled = false
+        hotkeyWarningItem.isHidden = true
 
-        for item in [pauseResumeItem, reloadTinycastItem, ignoreAppItem, permissionsItem, preferencesItem, quitItem] {
+        for item in [
+            finderAutomationItem,
+            hotkeyWarningItem,
+            pauseResumeItem,
+            reloadTinycastItem,
+            ignoreAppItem,
+            permissionsItem,
+            preferencesItem,
+            quitItem
+        ] {
             item.target = self
         }
 
         menu.addItem(statusHeaderItem)
         menu.addItem(tinycastInfoItem)
+        menu.addItem(finderAutomationItem)
+        menu.addItem(hotkeyWarningItem)
         menu.addItem(.separator())
         menu.addItem(pauseResumeItem)
         menu.addItem(reloadTinycastItem)
@@ -76,9 +115,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        // Always pull live Tinycast status so background dialog-time reloads reflect immediately (P2-1).
+        // Pull live cached statuses synchronously (non-blocking) and refresh Finder permission off MainActor.
         tinycastStatus = tinycastStatusProvider()
+        finderStatus = finderStatusProvider()
+        hotkeyErrorMessage = hotkeyErrorProvider()
         refreshMenuItems()
+
+        let refresh = refreshFinderStatus
+        Task { [weak self] in
+            let freshFinder = await refresh()
+            guard let self else { return }
+            if self.finderStatus != freshFinder {
+                self.finderStatus = freshFinder
+                self.refreshMenuItems()
+            }
+        }
     }
 
     private func refreshMenuItems() {
@@ -92,6 +143,30 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         tinycastInfoItem.title = "Tinycast Index: \(tinycastStatus.summaryText)"
+
+        switch finderStatus {
+        case .granted:
+            finderAutomationItem.title = "Finder Automation: \(finderStatus.label)"
+            finderAutomationItem.isEnabled = false
+        case .notDetermined:
+            finderAutomationItem.title = "Finder Automation: \(finderStatus.label) — Grant…"
+            finderAutomationItem.isEnabled = true
+        case .denied:
+            finderAutomationItem.title = "Finder Automation: \(finderStatus.label) — Open Settings…"
+            finderAutomationItem.isEnabled = true
+        case .finderNotRunning:
+            finderAutomationItem.title = "Finder Automation: \(finderStatus.label) — Launch Finder"
+            finderAutomationItem.isEnabled = true
+        }
+
+        if let hotkeyErr = hotkeyErrorMessage, !hotkeyErr.isEmpty {
+            hotkeyWarningItem.title = hotkeyErr
+            hotkeyWarningItem.isHidden = false
+            hotkeyWarningItem.isEnabled = true
+        } else {
+            hotkeyWarningItem.isHidden = true
+        }
+
         pauseResumeItem.title = isPaused ? "Resume JumpBar" : "Pause JumpBar"
 
         if let app = lastNonSelfApp {
@@ -166,6 +241,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handlePauseResume() { onTogglePaused?() }
     @objc private func handleReloadTinycast() { onReloadTinycast?() }
+    @objc private func handleFinderAutomationAction() { onFinderAutomationAction?() }
     @objc private func handleIgnoreCurrentApp() {
         guard let app = lastNonSelfApp else { return }
         onIgnoreApp?(app.bundleID, app.name)

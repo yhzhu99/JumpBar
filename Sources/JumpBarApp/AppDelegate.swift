@@ -15,9 +15,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let finderBridge = FinderBridge()
     private let pathInjector = PathInjector()
 
-    private lazy var statusBarController = StatusBarController { [weak self] in
-        self?.tinycastStore.snapshot().status ?? .notFound(expectedPath: JumpBarConfig.defaultTinycastIndexPath)
-    }
+    private lazy var statusBarController = StatusBarController(
+        tinycastStatusProvider: { [weak self] in
+            self?.tinycastStore.snapshot().status ?? .notFound(expectedPath: JumpBarConfig.defaultTinycastIndexPath)
+        },
+        finderStatusProvider: { [weak self] in
+            self?.finderBridge.cachedAutomationStatus() ?? .notDetermined
+        },
+        refreshFinderStatus: { [finderBridge] in
+            await finderBridge.refreshAutomationStatus(askUserIfNeeded: false)
+        },
+        hotkeyErrorProvider: { [weak self] in
+            self?.hotkeyManager.lastRegistrationFailureMessage
+        }
+    )
     private lazy var hotkeyManager = HotkeyManager(
         primarySpec: configStore.config.primaryHotkey,
         searchSpec: configStore.config.searchHotkey
@@ -38,11 +49,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var preferencesController = PreferencesWindowController(
         configStore: configStore,
         tinycastStore: tinycastStore,
-        zoxideLoader: zoxideLoader
+        zoxideLoader: zoxideLoader,
+        finderBridge: finderBridge,
+        hotkeyErrorProvider: { [weak self] in
+            self?.hotkeyManager.lastRegistrationFailureMessage
+        }
     ) { [weak self] in
         self?.handleSettingsChanged()
     }
 
+    private var isDuplicateInstance = false
     private var isPaused = false
     private var isJumpInProgress = false
     private var dialogGeneration: UInt64 = 0
@@ -56,11 +72,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var workspaceObserverToken: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Single-instance guard: terminate duplicate JumpBar processes cleanly before registering
+        // menu bar items, hotkeys, or AX observers.
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { $0.processIdentifier != myPID && !$0.isTerminated }
+            if let existing = others.first {
+                isDuplicateInstance = true
+                JumpBarLog.app.warning(
+                    "Another JumpBar instance (pid=\(existing.processIdentifier, privacy: .public)) is already running; terminating duplicate pid=\(myPID, privacy: .public)"
+                )
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
         NSApp.setActivationPolicy(.accessory)
         installMainMenu()
 
         wireCallbacks()
         preloadSourcesInBackground()
+
+        tinycastStore.startWatching { [weak self] status in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.statusBarController.updateState(isPaused: self.isPaused, tinycastStatus: status)
+                self.panelController.notifySourcesUpdated()
+            }
+        }
 
         accessibilityMonitor.start()
 
@@ -85,10 +125,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard !isDuplicateInstance else { return }
         removeGlobalMouseMonitor()
         if let token = workspaceObserverToken {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
+        tinycastStore.stopWatching()
         hotkeyManager.shutdown()
         accessibilityMonitor.stop()
         panelController.shutdown()
@@ -145,6 +187,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBarController.onReloadTinycast = { [weak self] in
             self?.reloadTinycastInBackground()
         }
+        statusBarController.onFinderAutomationAction = { [weak self] in
+            self?.handleMenuFinderAutomationAction()
+        }
         statusBarController.onIgnoreApp = { [weak self] bundleID, name in
             guard let self else { return }
             self.configStore.addIgnoredApp(bundleIdentifier: bundleID, displayName: name)
@@ -170,6 +215,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         hotkeyManager.onAction = { [weak self] action in
             self?.handleHotkey(action)
+        }
+        hotkeyManager.onRegistrationErrorChanged = { [weak self] errorMessage in
+            guard let self else { return }
+            self.preferencesController.updateHotkeyError(errorMessage)
+            self.statusBarController.updateState(
+                isPaused: self.isPaused,
+                tinycastStatus: self.tinycastStore.snapshot().status,
+                finderStatus: self.finderBridge.cachedAutomationStatus(),
+                hotkeyErrorMessage: errorMessage
+            )
         }
 
         panelController.onJumpRequested = { [weak self] item, dialog, forceEnclosingFolder in
@@ -201,12 +256,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        if FinderBridge.checkAutomationPermission(askUserIfNeeded: false) == .granted {
-            Task { [weak self] in
-                guard let self else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let finderStatus = await self.finderBridge.refreshAutomationStatus(askUserIfNeeded: false)
+            self.statusBarController.updateState(
+                isPaused: self.isPaused,
+                tinycastStatus: self.tinycastStore.snapshot().status,
+                finderStatus: finderStatus
+            )
+            if finderStatus == .granted {
                 let paths = await self.finderBridge.fetchOpenWindows()
                 if !paths.isEmpty {
                     self.configStore.recordObservedFinderFolders(paths)
+                }
+            }
+        }
+    }
+
+    private func handleMenuFinderAutomationAction() {
+        let current = finderBridge.cachedAutomationStatus()
+        switch current {
+        case .granted:
+            return
+        case .finderNotRunning:
+            FinderBridge.launchFinderIfNeeded()
+        case .denied:
+            FinderBridge.openAutomationSettings()
+        case .notDetermined:
+            Task { [weak self] in
+                guard let self else { return }
+                let updated = await self.finderBridge.refreshAutomationStatus(askUserIfNeeded: true)
+                self.statusBarController.updateState(
+                    isPaused: self.isPaused,
+                    tinycastStatus: self.tinycastStore.snapshot().status,
+                    finderStatus: updated
+                )
+                if updated == .denied {
+                    FinderBridge.openAutomationSettings()
                 }
             }
         }
@@ -227,7 +313,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleSettingsChanged() {
         let cfg = configStore.config
         hotkeyManager.updateSpecs(primary: cfg.primaryHotkey, search: cfg.searchHotkey)
-        statusBarController.updateState(isPaused: isPaused, tinycastStatus: tinycastStore.snapshot().status)
+        statusBarController.updateState(
+            isPaused: isPaused,
+            tinycastStatus: tinycastStore.snapshot().status,
+            finderStatus: finderBridge.cachedAutomationStatus(),
+            hotkeyErrorMessage: hotkeyManager.lastRegistrationFailureMessage
+        )
         if let activeDialog {
             panelController.showOrUpdate(for: activeDialog)
         }

@@ -35,10 +35,13 @@ final class OnboardingModel: ObservableObject {
 
     func refresh() {
         accessibilityGranted = AXIsProcessTrusted()
-        finderStatus = FinderBridge.checkAutomationPermission(askUserIfNeeded: false)
-        // Show instant cached snapshot first, then refresh off @MainActor so the 1s poll timer never stalls UI (P1-2).
+        // Show instant cached Tinycast snapshot first, then refresh Finder Automation & Tinycast off @MainActor.
         tinycastStatus = tinycastStore.snapshot().status
         let store = tinycastStore
+        Task { [weak self] in
+            let finderPerm = await FinderBridge.checkAutomationPermissionAsync(askUserIfNeeded: false)
+            self?.finderStatus = finderPerm
+        }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let latest = store.refreshIfNeeded(force: false)
             Task { @MainActor [weak self] in
@@ -56,15 +59,20 @@ final class OnboardingModel: ObservableObject {
         }
     }
 
-    func requestFinderAutomation() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let status = FinderBridge.checkAutomationPermission(askUserIfNeeded: true)
-            Task { @MainActor [weak self] in
-                self?.finderStatus = status
-                if status == .denied,
-                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
-                    NSWorkspace.shared.open(url)
-                }
+    func handleFinderAutomationAction() {
+        if finderStatus == .finderNotRunning {
+            FinderBridge.launchFinderIfNeeded()
+            return
+        }
+        if finderStatus == .denied {
+            FinderBridge.openAutomationSettings()
+            return
+        }
+        Task { [weak self] in
+            let status = await FinderBridge.checkAutomationPermissionAsync(askUserIfNeeded: true)
+            self?.finderStatus = status
+            if status == .denied {
+                FinderBridge.openAutomationSettings()
             }
         }
     }
@@ -118,11 +126,11 @@ private struct OnboardingView: View {
                 PermissionRow(
                     icon: "macwindow",
                     title: "Finder Automation",
-                    badgeText: model.finderStatus == .granted ? "Ready" : (model.finderStatus == .denied ? "Denied" : "Recommended"),
-                    badgeTone: model.finderStatus == .granted ? .green : .orange,
+                    badgeText: finderBadgeText,
+                    badgeTone: finderBadgeTone,
                     description: "Reads open Finder windows for one-click Quick Switch chips and background Finder clicks.",
-                    actionTitle: model.finderStatus == .granted ? nil : (model.finderStatus == .denied ? "Open Settings" : "Grant Access"),
-                    action: model.requestFinderAutomation
+                    actionTitle: finderActionTitle,
+                    action: model.handleFinderAutomationAction
                 )
 
                 PermissionRow(
@@ -152,6 +160,32 @@ private struct OnboardingView: View {
         }
         .padding(24)
         .frame(width: 500, height: 420)
+    }
+
+    private var finderBadgeText: String {
+        switch model.finderStatus {
+        case .granted: return "Ready"
+        case .notDetermined: return "Needs Approval"
+        case .denied: return "Denied"
+        case .finderNotRunning: return "Finder Not Running"
+        }
+    }
+
+    private var finderBadgeTone: Color {
+        switch model.finderStatus {
+        case .granted: return .green
+        case .notDetermined, .denied: return .orange
+        case .finderNotRunning: return .secondary
+        }
+    }
+
+    private var finderActionTitle: String? {
+        switch model.finderStatus {
+        case .granted: return nil
+        case .notDetermined: return "Grant Access"
+        case .denied: return "Open Settings"
+        case .finderNotRunning: return "Launch Finder"
+        }
     }
 
     private var tinycastDescription: String {

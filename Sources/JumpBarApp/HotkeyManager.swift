@@ -13,12 +13,14 @@ final class HotkeyManager {
     }
 
     var onAction: ((Action) -> Void)?
+    var onRegistrationErrorChanged: ((String?) -> Void)?
 
     private var eventHandlerRef: EventHandlerRef?
     private var registeredRefs: [EventHotKeyRef] = []
     private var isActive = false
     private var primarySpec: HotkeySpec
     private var searchSpec: HotkeySpec
+    private(set) var lastRegistrationFailureMessage: String?
 
     private static let signature: OSType = 0x4A4D5042 // 'JMPB'
 
@@ -34,6 +36,8 @@ final class HotkeyManager {
         if isActive {
             unregisterAll()
             registerAll()
+        } else if lastRegistrationFailureMessage != nil {
+            updateFailureMessage(nil)
         }
     }
 
@@ -84,17 +88,32 @@ final class HotkeyManager {
             }
             return noErr
         }
-        InstallEventHandler(GetApplicationEventTarget(), callback, 1, &eventType, refcon, &eventHandlerRef)
-    }
-
-    private func registerAll() {
-        register(spec: primarySpec, id: Action.primaryQuickSwitch.rawValue)
-        if searchSpec != primarySpec {
-            register(spec: searchSpec, id: Action.focusSearch.rawValue)
+        let status = InstallEventHandler(GetApplicationEventTarget(), callback, 1, &eventType, refcon, &eventHandlerRef)
+        if status != noErr {
+            JumpBarLog.hotkey.error("InstallEventHandler failed (OSStatus=\(status, privacy: .public))")
         }
     }
 
-    private func register(spec: HotkeySpec, id: UInt32) {
+    private func registerAll() {
+        var failedLabels: [String] = []
+        if !register(spec: primarySpec, id: Action.primaryQuickSwitch.rawValue) {
+            failedLabels.append(primarySpec.displayString)
+        }
+        if searchSpec != primarySpec {
+            if !register(spec: searchSpec, id: Action.focusSearch.rawValue) {
+                failedLabels.append(searchSpec.displayString)
+            }
+        }
+        if failedLabels.isEmpty {
+            updateFailureMessage(nil)
+        } else {
+            let joined = failedLabels.joined(separator: ", ")
+            updateFailureMessage("Shortcut conflict: \(joined) could not be registered")
+        }
+    }
+
+    @discardableResult
+    private func register(spec: HotkeySpec, id: UInt32) -> Bool {
         let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(
@@ -107,7 +126,18 @@ final class HotkeyManager {
         )
         if status == noErr, let ref {
             registeredRefs.append(ref)
+            return true
         }
+        JumpBarLog.hotkey.warning(
+            "RegisterEventHotKey failed for \(spec.displayString, privacy: .public) (keyCode=\(spec.keyCode, privacy: .public), OSStatus=\(status, privacy: .public))"
+        )
+        return false
+    }
+
+    private func updateFailureMessage(_ message: String?) {
+        guard lastRegistrationFailureMessage != message else { return }
+        lastRegistrationFailureMessage = message
+        onRegistrationErrorChanged?(message)
     }
 
     private func unregisterAll() {
