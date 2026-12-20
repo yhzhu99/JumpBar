@@ -185,6 +185,7 @@ final class PathInjector: @unchecked Sendable {
 
         // 3. Reuse an already-open GoToWindow if present; otherwise post ⇧⌘G with one bounded retry.
         var goToContext = findGoToSheetAndField(searchApps: searchApps)
+        let reusedExistingSheet = (goToContext != nil)
         if goToContext == nil {
             goToContext = triggerAndAwaitGoToSheet(
                 searchApps: searchApps,
@@ -222,6 +223,11 @@ final class PathInjector: @unchecked Sendable {
             return .goToSheetDidNotAppear
         }
 
+        // Narrow dismissal checks to the process that actually owns GoToWindow (avoiding deep host DOM scans on XPC dialogs).
+        let dismissalApps = makeDismissalApps(for: context, fallback: searchApps)
+        let sysWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sysWide, 0.15)
+
         // 4. Inject exact UTF-8/Unicode/CJK POSIX path via AX attribute (zero clipboard, zero IME).
         let setErr = AXUIElementSetAttributeValue(
             context.pathField,
@@ -230,9 +236,15 @@ final class PathInjector: @unchecked Sendable {
         )
         guard setErr == .success else {
             JumpBarLog.pathInjector.error(
-                "AXUIElementSetAttributeValue(kAXValueAttribute) failed with AXError=\(setErr.rawValue, privacy: .public); dismissing GoToWindow"
+                "AXUIElementSetAttributeValue(kAXValueAttribute) failed with AXError=\(setErr.rawValue, privacy: .public)"
             )
-            postKeyEvent(virtualKey: 53, flags: []) // Escape
+            dismissGoToSheetIfStillOpen(
+                context: context,
+                dismissalApps: dismissalApps,
+                sysWide: sysWide,
+                hostPID: hostPID,
+                dialogElementPID: dialogElementPID
+            )
             return .failedToSetPath
         }
 
@@ -251,13 +263,29 @@ final class PathInjector: @unchecked Sendable {
         }
         Thread.sleep(forTimeInterval: 0.035)
 
+        // Ensure PathTextField holds keyboard focus before posting Return (critical when reusing an
+        // already-open GoToWindow or recovering PathTextField from a focused autocomplete row).
+        let isFieldFocused = (axAttribute(context.pathField, kAXFocusedAttribute) as? Bool) == true
+        if reusedExistingSheet || context.recoveredFromNonField || !isFieldFocused {
+            let focusErr = AXUIElementSetAttributeValue(
+                context.pathField,
+                kAXFocusedAttribute as CFString,
+                kCFBooleanTrue
+            )
+            JumpBarLog.pathInjector.debug(
+                "Refocused PathTextField before Return (reused=\(reusedExistingSheet, privacy: .public), recovered=\(context.recoveredFromNonField, privacy: .public), AXError=\(focusErr.rawValue, privacy: .public))"
+            )
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+
         // 6. Confirm with a single private-state Return key event (immune to held physical modifiers).
         postKeyEvent(virtualKey: 36, flags: []) // Return
 
-        // 7. Verify GoToWindow dismisses cleanly using authoritative dialog window checks
+        // 7. Verify GoToWindow dismisses cleanly using authoritative owner-process window checks
         // (never treating a single transient focused==nil read as success).
         if awaitGoToSheetDismissal(
-            searchApps: searchApps,
+            searchApps: dismissalApps,
+            sysWide: sysWide,
             hostPID: hostPID,
             dialogElementPID: dialogElementPID,
             maxSteps: 60 // 600ms
@@ -269,12 +297,24 @@ final class PathInjector: @unchecked Sendable {
             return .success(resolvedPath: path)
         }
 
+        // Check once more before fallback in case GoToWindow closed on the final tick of the primary wait.
+        if checkGoToSheetPresence(
+            searchApps: dismissalApps,
+            sysWide: sysWide,
+            hostPID: hostPID,
+            dialogElementPID: dialogElementPID
+        ) == .confirmedGone {
+            JumpBarLog.pathInjector.info("GoToWindow confirmed dismissed right at primary wait boundary")
+            return .success(resolvedPath: path)
+        }
+
         // Fallback: if still open (e.g. older macOS AXComboBox), try explicit AXConfirm once.
         let confirmErr = AXUIElementPerformAction(context.pathField, kAXConfirmAction as CFString)
         JumpBarLog.pathInjector.debug("Fallback AXConfirm returned AXError=\(confirmErr.rawValue, privacy: .public)")
         if confirmErr == .success {
             if awaitGoToSheetDismissal(
-                searchApps: searchApps,
+                searchApps: dismissalApps,
+                sysWide: sysWide,
                 hostPID: hostPID,
                 dialogElementPID: dialogElementPID,
                 maxSteps: 25 // 250ms
@@ -283,12 +323,29 @@ final class PathInjector: @unchecked Sendable {
             }
         }
 
-        // Confirm timed out (e.g., OpenPanel allowedContentTypes filter rejected the file):
-        // press Escape so GoToWindow is never left orphaned on screen.
-        JumpBarLog.pathInjector.warning(
-            "GoToWindow confirm timed out (hostPID=\(hostPID, privacy: .public), dialogPID=\(dialogElementPID, privacy: .public)); sending Escape cleanup"
+        // Re-check presence BEFORE treating as timeout or sending any dismissal event (covers
+        // `.invalidUIElement` when `pathField` was already destroyed after a slow successful jump).
+        let finalPresence = checkGoToSheetPresence(
+            searchApps: dismissalApps,
+            sysWide: sysWide,
+            hostPID: hostPID,
+            dialogElementPID: dialogElementPID
         )
-        postKeyEvent(virtualKey: 53, flags: []) // Escape
+        if finalPresence == .confirmedGone {
+            JumpBarLog.pathInjector.info("GoToWindow confirmed dismissed during fallback check; skipping Escape cleanup")
+            return .success(resolvedPath: path)
+        }
+
+        JumpBarLog.pathInjector.warning(
+            "GoToWindow confirm timed out (hostPID=\(hostPID, privacy: .public), dialogPID=\(dialogElementPID, privacy: .public), presence=\(String(describing: finalPresence), privacy: .public))"
+        )
+        dismissGoToSheetIfStillOpen(
+            context: context,
+            dismissalApps: dismissalApps,
+            sysWide: sysWide,
+            hostPID: hostPID,
+            dialogElementPID: dialogElementPID
+        )
         return .confirmTimedOut
     }
 
@@ -375,8 +432,13 @@ final class PathInjector: @unchecked Sendable {
         return isHostAppActiveAndFrontmost(hostPID: hostPID)
     }
 
+    private struct SearchAppTarget {
+        let pid: pid_t
+        let element: AXUIElement
+    }
+
     private func triggerAndAwaitGoToSheet(
-        searchApps: [AXUIElement],
+        searchApps: [SearchAppTarget],
         hostPID: pid_t,
         dialogElementPID: pid_t,
         waitSteps: Int
@@ -404,40 +466,109 @@ final class PathInjector: @unchecked Sendable {
         }
     }
 
-    private func makeSearchAppElements(hostPID: pid_t, dialogElementPID: pid_t) -> [AXUIElement] {
-        var elements: [AXUIElement] = []
+    private func makeSearchAppElements(hostPID: pid_t, dialogElementPID: pid_t) -> [SearchAppTarget] {
+        var elements: [SearchAppTarget] = []
         if dialogElementPID > 0 && dialogElementPID != hostPID {
             let xpcApp = AXUIElementCreateApplication(dialogElementPID)
             AXUIElementSetMessagingTimeout(xpcApp, 0.20)
-            elements.append(xpcApp)
+            elements.append(SearchAppTarget(pid: dialogElementPID, element: xpcApp))
         }
         let hostApp = AXUIElementCreateApplication(hostPID)
         AXUIElementSetMessagingTimeout(hostApp, 0.20)
-        elements.append(hostApp)
+        elements.append(SearchAppTarget(pid: hostPID, element: hostApp))
         return elements
     }
 
-    // MARK: - AX Go-To Sheet Lookup & Confirm Verification
+    private func makeDismissalApps(for context: GoToContext, fallback: [SearchAppTarget]) -> [SearchAppTarget] {
+        if context.ownerPID > 0 {
+            if let matched = fallback.first(where: { $0.pid == context.ownerPID }) {
+                return [matched]
+            }
+            let ownerEl = AXUIElementCreateApplication(context.ownerPID)
+            AXUIElementSetMessagingTimeout(ownerEl, 0.20)
+            return [SearchAppTarget(pid: context.ownerPID, element: ownerEl)]
+        }
+        return fallback.first.map { [$0] } ?? fallback
+    }
+
+    // MARK: - AX Go-To Sheet Lookup, Safe Dismissal & Confirm Verification
 
     private struct GoToContext {
         let goToSheet: AXUIElement?
         let pathField: AXUIElement
+        let ownerPID: pid_t
+        let recoveredFromNonField: Bool
     }
 
-    private enum GoToPresenceState {
-        case stillOpen
-        case confirmedGone
-        case indeterminateAXError
+    /// Dismisses an orphaned GoToWindow ONLY when the host app is still frontmost AND
+    /// GoToWindow is positively confirmed `.stillOpen` (preferring `kAXCancelAction` over Escape
+    /// so we never accidentally cancel the user's underlying Open/Save dialog or hit another app).
+    private func dismissGoToSheetIfStillOpen(
+        context: GoToContext,
+        dismissalApps: [SearchAppTarget],
+        sysWide: AXUIElement,
+        hostPID: pid_t,
+        dialogElementPID: pid_t
+    ) {
+        let frontmost = isHostAppActiveAndFrontmost(hostPID: hostPID)
+        let presence = checkGoToSheetPresence(
+            searchApps: dismissalApps,
+            sysWide: sysWide,
+            hostPID: hostPID,
+            dialogElementPID: dialogElementPID
+        )
+        guard DialogHeuristics.shouldSendEscapeToDismissGoToSheet(
+            isHostFrontmost: frontmost,
+            presence: presence
+        ) else {
+            JumpBarLog.pathInjector.debug(
+                "Skipping GoToWindow dismissal (frontmost=\(frontmost, privacy: .public), presence=\(String(describing: presence), privacy: .public))"
+            )
+            return
+        }
+
+        if let sheet = context.goToSheet {
+            let cancelErr = AXUIElementPerformAction(sheet, kAXCancelAction as CFString)
+            if cancelErr == .success {
+                Thread.sleep(forTimeInterval: 0.03)
+                let afterCancel = checkGoToSheetPresence(
+                    searchApps: dismissalApps,
+                    sysWide: sysWide,
+                    hostPID: hostPID,
+                    dialogElementPID: dialogElementPID
+                )
+                if afterCancel != .stillOpen {
+                    JumpBarLog.pathInjector.debug("Dismissed orphaned GoToWindow cleanly via kAXCancelAction")
+                    return
+                }
+            }
+        }
+
+        // Re-verify immediately before synthetic Escape so a closing sheet never leaks Escape to Open/Save.
+        let stillFrontmost = isHostAppActiveAndFrontmost(hostPID: hostPID)
+        let stillPresence = checkGoToSheetPresence(
+            searchApps: dismissalApps,
+            sysWide: sysWide,
+            hostPID: hostPID,
+            dialogElementPID: dialogElementPID
+        )
+        guard DialogHeuristics.shouldSendEscapeToDismissGoToSheet(
+            isHostFrontmost: stillFrontmost,
+            presence: stillPresence
+        ) else {
+            return
+        }
+        JumpBarLog.pathInjector.debug("Sending guarded Escape cleanup for confirmed-open GoToWindow")
+        postKeyEvent(virtualKey: 53, flags: []) // Escape
     }
 
     private func awaitGoToSheetDismissal(
-        searchApps: [AXUIElement],
+        searchApps: [SearchAppTarget],
+        sysWide: AXUIElement,
         hostPID: pid_t,
         dialogElementPID: pid_t,
         maxSteps: Int
     ) -> Bool {
-        let sysWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(sysWide, 0.15)
         var consecutiveGone = 0
 
         for _ in 0..<maxSteps {
@@ -462,23 +593,23 @@ final class PathInjector: @unchecked Sendable {
     }
 
     private func checkGoToSheetPresence(
-        searchApps: [AXUIElement],
+        searchApps: [SearchAppTarget],
         sysWide: AXUIElement,
         hostPID: pid_t,
         dialogElementPID: pid_t
-    ) -> GoToPresenceState {
+    ) -> GoToSheetPresence {
         var primaryWindowQuerySucceeded = false
         var anyWindowQuerySucceeded = false
 
-        for (index, appElement) in searchApps.enumerated() {
+        for (index, target) in searchApps.enumerated() {
             var value: CFTypeRef?
-            let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value)
+            let err = AXUIElementCopyAttributeValue(target.element, kAXWindowsAttribute as CFString, &value)
             if err == .success, let windows = value as? [AXUIElement] {
                 anyWindowQuerySucceeded = true
                 if index == 0 {
                     primaryWindowQuerySucceeded = true
                 }
-                for window in windows {
+                for window in windows.prefix(12) {
                     if findGoToSheet(in: window, depth: 0) != nil {
                         return .stillOpen
                     }
@@ -507,13 +638,18 @@ final class PathInjector: @unchecked Sendable {
         return .indeterminateAXError
     }
 
-    private func findGoToSheetAndField(searchApps: [AXUIElement]) -> GoToContext? {
-        for appElement in searchApps {
-            if let windows = axAttribute(appElement, kAXWindowsAttribute) as? [AXUIElement] {
-                for window in windows {
+    private func findGoToSheetAndField(searchApps: [SearchAppTarget]) -> GoToContext? {
+        for target in searchApps {
+            if let windows = axAttribute(target.element, kAXWindowsAttribute) as? [AXUIElement] {
+                for window in windows.prefix(12) {
                     if let sheet = findGoToSheet(in: window, depth: 0),
                        let field = findPathField(in: sheet, depth: 0, insideGoToSheet: true) {
-                        return GoToContext(goToSheet: sheet, pathField: field)
+                        return GoToContext(
+                            goToSheet: sheet,
+                            pathField: field,
+                            ownerPID: target.pid,
+                            recoveredFromNonField: false
+                        )
                     }
                 }
             }
@@ -542,20 +678,33 @@ final class PathInjector: @unchecked Sendable {
                 cursor = axAttribute(cur, kAXParentAttribute).map { $0 as! AXUIElement }
             }
 
+            var ownerPID: pid_t = 0
+            AXUIElementGetPid(parentSheet ?? focused, &ownerPID)
+
             if DialogHeuristics.isGoToPathField(
                 role: role,
                 subrole: subrole,
                 identifier: id,
                 insideGoToSheet: insideGoTo
             ) {
-                return GoToContext(goToSheet: parentSheet, pathField: focused)
+                return GoToContext(
+                    goToSheet: parentSheet,
+                    pathField: focused,
+                    ownerPID: ownerPID,
+                    recoveredFromNonField: false
+                )
             }
 
             // If focus landed on an autocomplete suggestion row inside GoToWindow, walk down
             // from the enclosing GoToSheet to recover `PathTextField`.
             if let parentSheet,
                let field = findPathField(in: parentSheet, depth: 0, insideGoToSheet: true) {
-                return GoToContext(goToSheet: parentSheet, pathField: field)
+                return GoToContext(
+                    goToSheet: parentSheet,
+                    pathField: field,
+                    ownerPID: ownerPID,
+                    recoveredFromNonField: true
+                )
             }
         }
 
@@ -582,12 +731,24 @@ final class PathInjector: @unchecked Sendable {
         if DialogHeuristics.isGoToSheet(identifier: id, title: title) {
             return element
         }
-        guard depth < 6, let children = axAttribute(element, kAXChildrenAttribute) as? [AXUIElement] else {
+
+        // Fast-path: check direct `AXSheets` before any child traversal (zero DOM overhead).
+        if depth < 4, let sheets = axAttribute(element, "AXSheets") as? [AXUIElement] {
+            for sheet in sheets.prefix(8) {
+                if let found = findGoToSheet(in: sheet, depth: depth + 1) {
+                    return found
+                }
+            }
+        }
+
+        guard depth < 4, let children = axAttribute(element, kAXChildrenAttribute) as? [AXUIElement] else {
             return nil
         }
-        for child in children {
+        for child in children.prefix(24) {
             let role = axString(child, kAXRoleAttribute) ?? ""
-            if role == kAXSheetRole || role == kAXPopoverRole || role == kAXWindowRole || role == kAXGroupRole {
+            let shouldDescend = (role == kAXSheetRole || role == kAXPopoverRole || role == kAXWindowRole)
+                || (role == kAXGroupRole && depth < 2)
+            if shouldDescend {
                 if let found = findGoToSheet(in: child, depth: depth + 1) {
                     return found
                 }
@@ -611,7 +772,7 @@ final class PathInjector: @unchecked Sendable {
         guard depth < 6, let children = axAttribute(element, kAXChildrenAttribute) as? [AXUIElement] else {
             return nil
         }
-        for child in children {
+        for child in children.prefix(32) {
             if let found = findPathField(in: child, depth: depth + 1, insideGoToSheet: insideGoToSheet) {
                 return found
             }

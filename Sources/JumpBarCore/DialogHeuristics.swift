@@ -119,6 +119,13 @@ public struct ResolvedJumpTarget: Equatable, Sendable {
     }
 }
 
+/// Live AX presence classification for macOS's native Go-to-Folder (`⇧⌘G`) sheet.
+public enum GoToSheetPresence: Equatable, Sendable {
+    case stillOpen
+    case confirmedGone
+    case indeterminateAXError
+}
+
 /// Pure classification rules grounded in empirical macOS 14–27 AX tree observations.
 public enum DialogHeuristics {
     public static let xpcOpenSaveBundleID = "com.apple.appkit.xpc.openAndSavePanelService"
@@ -294,6 +301,30 @@ public enum DialogHeuristics {
         guard !normalizedExpected.isEmpty else { return false }
         let normalizedField = PathUtilities.normalizePath(fieldValue)
         return normalizedField == normalizedExpected || fieldValue == normalizedExpected
+    }
+
+    /// Returns `true` ONLY when it is safe to dismiss GoToWindow via `AXCancel` / `Escape`.
+    /// Never fires `Escape` when GoToWindow is already gone, when AX reads are indeterminate,
+    /// or when the user switched away from the host app (preventing accidental cancellation of
+    /// the underlying Open/Save dialog or an unrelated foreground app).
+    public static func shouldSendEscapeToDismissGoToSheet(
+        isHostFrontmost: Bool,
+        presence: GoToSheetPresence
+    ) -> Bool {
+        isHostFrontmost && presence == .stillOpen
+    }
+
+    /// Prevents a tracked dialog's stable `CGWindowID` identity (`pid:X:win:Y`) from regressing
+    /// back to a fallback AX hash (`pid:X:ax:H`) during fast drag/resize when `CGWindowList`
+    /// bounds transiently lag >24pt behind `AXPosition`.
+    public static func stabilizeTrackedWindowIdentity(
+        previousIdentity: String,
+        resolvedIdentity: String
+    ) -> String {
+        if previousIdentity.contains(":win:") && !resolvedIdentity.contains(":win:") {
+            return previousIdentity
+        }
+        return resolvedIdentity
     }
 
     /// Identifies macOS's native "Go to the Folder" sheet (`⇧⌘G`) across macOS 14–27 and common locales.
