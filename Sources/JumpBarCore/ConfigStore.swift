@@ -157,6 +157,58 @@ public final class ConfigStore: @unchecked Sendable {
         }
     }
 
+    /// Removes a confirmed-missing path from `globalHistory`, `perAppHistory`, and
+    /// `recentFinderHistory` without ever auto-deleting user Favorites.
+    @discardableResult
+    public func prunePathFromHistory(_ path: String) -> Int {
+        let normalized = PathUtilities.normalizePath(path)
+        let canonical = PathUtilities.canonicalPath(normalized)
+        guard !normalized.isEmpty else { return 0 }
+
+        func matches(_ entryPath: String) -> Bool {
+            entryPath == normalized || PathUtilities.canonicalPath(entryPath) == canonical
+        }
+
+        var removedTotal = 0
+        let url = configURL
+        lock.withLock {
+            let beforeGlobal = _config.globalHistory.count
+            _config.globalHistory.removeAll { matches($0.path) }
+            removedTotal += (beforeGlobal - _config.globalHistory.count)
+
+            let beforeFinder = _config.recentFinderHistory.count
+            _config.recentFinderHistory.removeAll { matches($0.path) }
+            removedTotal += (beforeFinder - _config.recentFinderHistory.count)
+
+            for key in Array(_config.perAppHistory.keys) {
+                guard var list = _config.perAppHistory[key] else { continue }
+                let before = list.count
+                list.removeAll { matches($0.path) }
+                let delta = before - list.count
+                if delta > 0 {
+                    removedTotal += delta
+                    if list.isEmpty {
+                        _config.perAppHistory.removeValue(forKey: key)
+                    } else {
+                        _config.perAppHistory[key] = list
+                    }
+                }
+            }
+
+            if removedTotal > 0 {
+                let snapshot = _config
+                writeQueue.async {
+                    Self.write(snapshot, to: url)
+                }
+            }
+        }
+
+        if removedTotal > 0 {
+            JumpBarLog.config.info("Pruned \(removedTotal, privacy: .public) stale history entries")
+        }
+        return removedTotal
+    }
+
     private static func upsertHistory(
         _ list: inout [JumpHistoryEntry],
         path: String,
@@ -212,7 +264,12 @@ public final class ConfigStore: @unchecked Sendable {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard var decoded = try? decoder.decode(JumpBarConfig.self, from: data) else {
+        var decoded: JumpBarConfig
+        do {
+            decoded = try decoder.decode(JumpBarConfig.self, from: data)
+        } catch {
+            JumpBarLog.config.error("Failed to decode config.json (\(error.localizedDescription, privacy: .public)); backing up corrupt file before resetting to defaults")
+            Self.backupCorruptConfig(data: data, originalURL: url)
             return JumpBarConfig()
         }
 
@@ -245,6 +302,32 @@ public final class ConfigStore: @unchecked Sendable {
             }
         }
         return decoded
+    }
+
+    private static func backupCorruptConfig(data: Data, originalURL: URL) {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: Date())
+
+        let dir = originalURL.deletingLastPathComponent()
+        let baseName = originalURL.lastPathComponent
+        let fm = FileManager.default
+
+        var candidate = dir.appendingPathComponent("\(baseName).corrupt.\(stamp).bak")
+        var suffix = 1
+        while fm.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(baseName).corrupt.\(stamp)-\(suffix).bak")
+            suffix += 1
+        }
+
+        do {
+            try data.write(to: candidate, options: [.atomic])
+            JumpBarLog.config.warning("Backed up corrupt config to \(candidate.lastPathComponent, privacy: .public)")
+        } catch {
+            JumpBarLog.config.error("Failed to back up corrupt config: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private static func write(_ cfg: JumpBarConfig, to url: URL) {
