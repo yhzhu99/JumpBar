@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import JumpBarCore
 
 /// Primary macOS application coordinator wiring dialog monitoring, Tinycast index loading,
@@ -59,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var isDuplicateInstance = false
+    private var singleInstanceLockFD: Int32 = -1
     private var isPaused = false
     private var isJumpInProgress = false
     private var dialogGeneration: UInt64 = 0
@@ -72,20 +74,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var workspaceObserverToken: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Single-instance guard: terminate duplicate JumpBar processes cleanly before registering
-        // menu bar items, hotkeys, or AX observers.
-        if let bundleID = Bundle.main.bundleIdentifier {
+        // Atomic kernel-enforced single-instance guard (prevents simultaneous-launch mutual termination).
+        guard acquireSingleInstanceLock() else {
+            isDuplicateInstance = true
             let myPID = ProcessInfo.processInfo.processIdentifier
-            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-                .filter { $0.processIdentifier != myPID && !$0.isTerminated }
-            if let existing = others.first {
-                isDuplicateInstance = true
-                JumpBarLog.app.warning(
-                    "Another JumpBar instance (pid=\(existing.processIdentifier, privacy: .public)) is already running; terminating duplicate pid=\(myPID, privacy: .public)"
-                )
-                NSApp.terminate(nil)
-                return
-            }
+            JumpBarLog.app.warning(
+                "Another JumpBar instance already holds the single-instance lock; terminating duplicate pid=\(myPID, privacy: .public)"
+            )
+            NSApp.terminate(nil)
+            return
         }
 
         NSApp.setActivationPolicy(.accessory)
@@ -135,6 +132,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         accessibilityMonitor.stop()
         panelController.shutdown()
         configStore.flushPendingWrites()
+        releaseSingleInstanceLock()
+    }
+
+    private func acquireSingleInstanceLock() -> Bool {
+        let lockDir = ConfigStore.defaultConfigURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+        let lockPath = lockDir.appendingPathComponent("jumpbar.lock").path
+
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        if fd >= 0 {
+            // Ensure subprocesses (osascript/zoxide) never inherit the single-instance lock FD.
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                singleInstanceLockFD = fd
+                return true
+            }
+            let err = errno
+            close(fd)
+            if err == EWOULDBLOCK {
+                return false
+            }
+        }
+
+        // Deterministic fallback if lockfile cannot be opened: yield only to an older (or lower-PID) instance.
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let me = NSRunningApplication.current
+            let myPID = me.processIdentifier
+            let myLaunch = me.launchDate ?? Date.distantFuture
+            let seniorExists = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains { other in
+                guard other.processIdentifier != myPID, !other.isTerminated else { return false }
+                let otherLaunch = other.launchDate ?? Date.distantFuture
+                if otherLaunch != myLaunch {
+                    return otherLaunch < myLaunch
+                }
+                return other.processIdentifier < myPID
+            }
+            if seniorExists {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func releaseSingleInstanceLock() {
+        if singleInstanceLockFD >= 0 {
+            _ = flock(singleInstanceLockFD, LOCK_UN)
+            close(singleInstanceLockFD)
+            singleInstanceLockFD = -1
+        }
     }
 
     // MARK: - Main Menu (Standard Edit & Window Shortcuts for LSUIElement App)
