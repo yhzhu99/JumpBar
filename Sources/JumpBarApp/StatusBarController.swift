@@ -13,7 +13,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     var onOpenPreferences: (() -> Void)?
     var onQuit: (() -> Void)?
 
-    private let statusItem: NSStatusItem
+    private let statusItem: NSStatusItem?
+    private let statusButtonProvider: () -> NSButton?
     private let menu = NSMenu()
     private let tinycastStatusProvider: () -> TinycastIndexStatus
     private let finderStatusProvider: () -> FinderAutomationStatus
@@ -21,6 +22,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let hotkeyErrorProvider: () -> String?
 
     private var isPaused: Bool = false
+    private var renderedIconPausedState: Bool?
     private var tinycastStatus: TinycastIndexStatus
     private var finderStatus: FinderAutomationStatus
     private var hotkeyErrorMessage: String?
@@ -37,12 +39,33 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let preferencesItem = NSMenuItem(title: "Preferences…", action: #selector(handleOpenPreferences), keyEquivalent: ",")
     private let quitItem = NSMenuItem(title: "Quit JumpBar", action: #selector(handleQuit), keyEquivalent: "q")
 
-    init(
+    convenience init(
         tinycastStatusProvider: @escaping () -> TinycastIndexStatus,
         finderStatusProvider: @escaping () -> FinderAutomationStatus,
         refreshFinderStatus: @escaping @Sendable () async -> FinderAutomationStatus,
         hotkeyErrorProvider: @escaping () -> String?
     ) {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        self.init(
+            statusItem: item,
+            buttonProvider: { [weak item] in item?.button },
+            tinycastStatusProvider: tinycastStatusProvider,
+            finderStatusProvider: finderStatusProvider,
+            refreshFinderStatus: refreshFinderStatus,
+            hotkeyErrorProvider: hotkeyErrorProvider
+        )
+    }
+
+    init(
+        statusItem: NSStatusItem?,
+        buttonProvider: @escaping () -> NSButton?,
+        tinycastStatusProvider: @escaping () -> TinycastIndexStatus,
+        finderStatusProvider: @escaping () -> FinderAutomationStatus,
+        refreshFinderStatus: @escaping @Sendable () async -> FinderAutomationStatus,
+        hotkeyErrorProvider: @escaping () -> String?
+    ) {
+        self.statusItem = statusItem
+        self.statusButtonProvider = buttonProvider
         self.tinycastStatusProvider = tinycastStatusProvider
         self.finderStatusProvider = finderStatusProvider
         self.refreshFinderStatus = refreshFinderStatus
@@ -50,12 +73,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         self.tinycastStatus = tinycastStatusProvider()
         self.finderStatus = finderStatusProvider()
         self.hotkeyErrorMessage = hotkeyErrorProvider()
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
 
         configureButtonIcon(paused: false)
         setupMenu()
-        statusItem.menu = menu
+        statusItem?.menu = menu
     }
 
     func updateState(
@@ -178,10 +200,24 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    static func accessibilityLabel(paused: Bool) -> String {
+        paused ? "JumpBar (Paused)" : "JumpBar"
+    }
+
     private func configureButtonIcon(paused: Bool) {
-        guard let button = statusItem.button else { return }
-        button.image = Self.makeTemplateIcon(paused: paused)
-        button.toolTip = paused ? "JumpBar (Paused)" : "JumpBar"
+        guard renderedIconPausedState != paused else { return }
+        guard let button = statusButtonProvider() else { return }
+        let label = Self.accessibilityLabel(paused: paused)
+        let icon = Self.makeTemplateIcon(paused: paused)
+        icon.accessibilityDescription = label
+        button.image = icon
+        // Never attach a tooltip to the menu bar NSStatusBarButton: on dual-display setups,
+        // AppKit's NSToolTipManager can orphan AXHelpTag windows at Layer 103 for .accessory apps.
+        button.toolTip = nil
+        button.removeAllToolTips()
+        button.setAccessibilityLabel(label)
+        button.cell?.setAccessibilityLabel(label)
+        renderedIconPausedState = paused
     }
 
     /// Draws a crisp monochrome Apple-style menu bar template icon: rounded folder + jump arrow.

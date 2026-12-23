@@ -48,6 +48,14 @@ let package = Package(
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
+        ),
+        .testTarget(
+            name: "JumpBarAppTests",
+            dependencies: ["JumpBarApp", "JumpBarCore"],
+            path: "Tests/JumpBarAppTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
         )
     ]
 )

@@ -1,6 +1,18 @@
 import AppKit
 import JumpBarCore
 
+extension NSView {
+    /// Updates `toolTip` only when the string actually changes, preventing redundant
+    /// `NSToolTipManager` tracking-rect churn while ensuring `nil` clears active tooltips.
+    func setToolTipIfChanged(_ newValue: String?) {
+        guard toolTip != newValue else { return }
+        toolTip = newValue
+        if newValue == nil {
+            removeAllToolTips()
+        }
+    }
+}
+
 /// Delegate protocol connecting `CompactBarView` interactions to `CompanionPanelController`.
 @MainActor
 protocol CompactBarViewDelegate: AnyObject {
@@ -56,6 +68,7 @@ final class JumpSearchField: NSTextField {
 @MainActor
 private final class FinderChipButton: NSControl {
     let path: String
+    private let toolTipText: String
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
     private var isHovered = false
@@ -63,12 +76,14 @@ private final class FinderChipButton: NSControl {
 
     init(path: String, title: String, maxWidth: CGFloat) {
         self.path = path
+        self.toolTipText = "Jump to Finder folder: \(PathUtilities.abbreviateHome(path))"
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.5
-        toolTip = "Jump to Finder folder: \(PathUtilities.abbreviateHome(path))"
+        setAccessibilityLabel(toolTipText)
+        setToolTipIfChanged(toolTipText)
 
         iconView.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "Finder folder")
         iconView.symbolConfiguration = .init(pointSize: 10.5, weight: .medium)
@@ -101,6 +116,16 @@ private final class FinderChipButton: NSControl {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    func setToolTipEnabled(_ enabled: Bool) {
+        setToolTipIfChanged(enabled ? toolTipText : nil)
+    }
+
+    func resetHoverState() {
+        guard isHovered else { return }
+        isHovered = false
+        updateAppearance()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -155,6 +180,8 @@ private final class FinderChipButton: NSControl {
 /// Self-explanatory icon button with locked 26×26pt square geometry and calm hover highlight.
 @MainActor
 private final class BarIconButton: NSControl {
+    private let tooltipText: String
+    private var currentSymbolName: String
     private let iconView = NSImageView()
     private var isHovered = false
     private var trackingArea: NSTrackingArea?
@@ -168,11 +195,14 @@ private final class BarIconButton: NSControl {
     }
 
     init(symbolName: String, tooltip: String) {
+        self.tooltipText = tooltip
+        self.currentSymbolName = symbolName
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
-        toolTip = tooltip
+        setAccessibilityLabel(tooltip)
+        setToolTipIfChanged(tooltip)
 
         iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
         iconView.symbolConfiguration = .init(pointSize: 12.5, weight: .medium)
@@ -191,7 +221,19 @@ private final class BarIconButton: NSControl {
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
 
     func setSymbol(_ name: String) {
-        iconView.image = NSImage(systemSymbolName: name, accessibilityDescription: toolTip)
+        guard currentSymbolName != name else { return }
+        currentSymbolName = name
+        iconView.image = NSImage(systemSymbolName: name, accessibilityDescription: tooltipText)
+    }
+
+    func setToolTipEnabled(_ enabled: Bool) {
+        setToolTipIfChanged(enabled ? tooltipText : nil)
+    }
+
+    func resetHoverState() {
+        guard isHovered else { return }
+        isHovered = false
+        updateAppearance()
     }
 
     override func updateTrackingAreas() {
@@ -269,6 +311,7 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
     private var filterMode: BarFilterMode = .all
     private var lastChipLayoutWidth: CGFloat = 0
     private var statusDismissWork: DispatchWorkItem?
+    private var toolTipsEnabled: Bool = true
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -330,6 +373,7 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         clearButton.target = self
         clearButton.action = #selector(handleClearClicked)
         clearButton.isHidden = true
+        clearButton.setToolTipEnabled(false)
         clearButton.translatesAutoresizingMaskIntoConstraints = false
 
         finderChipsStack.orientation = .horizontal
@@ -483,7 +527,6 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         statusDismissWork?.cancel()
         let effectiveDuration = duration ?? (isWarning ? 2.4 : 0.9)
         statusLabel.stringValue = text
-        statusLabel.toolTip = text
         statusIcon.image = NSImage(
             systemSymbolName: isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
             accessibilityDescription: isWarning ? "Warning" : "Done"
@@ -505,10 +548,36 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDuration, execute: work)
     }
 
+    /// Re-enables tooltips on currently visible controls when the companion bar becomes visible.
+    func prepareForShow() {
+        guard !toolTipsEnabled else { return }
+        toolTipsEnabled = true
+        syncControlToolTips()
+    }
+
+    /// Clears hover highlights, pending status timers, and active tooltips before ordering out the panel.
+    func prepareForHide() {
+        statusDismissWork?.cancel()
+        statusDismissWork = nil
+        if !statusPill.isHidden {
+            statusPill.isHidden = true
+        }
+        clearButton.resetHoverState()
+        historyButton.resetHoverState()
+        favoritesButton.resetHoverState()
+        actionsButton.resetHoverState()
+        for case let chip as FinderChipButton in finderChipsStack.arrangedSubviews {
+            chip.resetHoverState()
+        }
+        toolTipsEnabled = false
+        updateRightControlsVisibility()
+    }
+
     // MARK: - Layout & Appearance
 
     private func rebuildFinderChips() {
         for arranged in finderChipsStack.arrangedSubviews {
+            arranged.setToolTipIfChanged(nil)
             finderChipsStack.removeArrangedSubview(arranged)
             arranged.removeFromSuperview()
         }
@@ -532,6 +601,7 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
             chip.action = #selector(handleFinderChipClicked(_:))
             finderChipsStack.addArrangedSubview(chip)
         }
+        syncControlToolTips()
     }
 
     private func updateRightControlsVisibility() {
@@ -540,6 +610,18 @@ final class CompactBarView: NSVisualEffectView, NSTextFieldDelegate {
         clearButton.isHidden = !hasText
         finderChipsStack.isHidden = hasText || showingStatus || !showFinderChips || finderPaths.isEmpty
         divider.isHidden = finderChipsStack.isHidden && statusPill.isHidden && clearButton.isHidden
+        syncControlToolTips()
+    }
+
+    private func syncControlToolTips() {
+        clearButton.setToolTipEnabled(toolTipsEnabled && !clearButton.isHidden)
+        historyButton.setToolTipEnabled(toolTipsEnabled && !historyButton.isHidden)
+        favoritesButton.setToolTipEnabled(toolTipsEnabled && !favoritesButton.isHidden)
+        actionsButton.setToolTipEnabled(toolTipsEnabled && !actionsButton.isHidden)
+        let chipsToolTipsEnabled = toolTipsEnabled && !finderChipsStack.isHidden
+        for case let chip as FinderChipButton in finderChipsStack.arrangedSubviews {
+            chip.setToolTipEnabled(chipsToolTipsEnabled)
+        }
     }
 
     private func updateVisualAppearance() {

@@ -9,6 +9,16 @@ import JumpBarCore
 /// `NSApp.mainMenu` while another host application remains active.
 @MainActor
 final class JumpBarPanel: NSPanel {
+    override init(
+        contentRect: NSRect,
+        styleMask style: NSWindow.StyleMask,
+        backing backingStoreType: NSWindow.BackingStoreType,
+        defer flag: Bool
+    ) {
+        super.init(contentRect: contentRect, styleMask: style, backing: backingStoreType, defer: flag)
+        allowsToolTipsWhenApplicationIsInactive = false
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
@@ -116,6 +126,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
+        panel.allowsToolTipsWhenApplicationIsInactive = false
         panel.isMovable = false
         panel.animationBehavior = .none
         panel.initialFirstResponder = nil
@@ -129,6 +140,8 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         resultsView.translatesAutoresizingMaskIntoConstraints = false
         compactBar.delegate = self
         resultsView.delegate = self
+        compactBar.prepareForHide()
+        resultsView.prepareForHide()
         resultsView.isHidden = true
 
         rootContainer.addSubview(compactBar)
@@ -155,6 +168,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
             isExpanded = false
             compactBar.setQueryText("", notifyDelegate: false)
             compactBar.setExpanded(false, filterMode: .all)
+            resultsView.prepareForHide()
             resultsView.isHidden = true
             refreshAsyncSources()
         }
@@ -167,6 +181,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         )
         currentLayout = layout
 
+        compactBar.prepareForShow()
         compactBar.updateFinderWindows(finderBridge.cachedOpenWindows(), showChips: cfg.showQuickFinderChips)
         applyLayoutFrames(layout: layout, displays: displays)
 
@@ -183,6 +198,8 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         currentQuery = ""
         compactBar.setQueryText("", notifyDelegate: false)
         compactBar.setExpanded(false, filterMode: .all)
+        compactBar.prepareForHide()
+        resultsView.prepareForHide()
         resultsView.isHidden = true
         if panel.isVisible {
             panel.orderOut(nil)
@@ -220,6 +237,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         compactBar.setQueryText("", notifyDelegate: false)
         compactBar.setExpanded(false, filterMode: .all)
         compactBar.setSearchFocused(false)
+        resultsView.prepareForHide()
         resultsView.isHidden = true
 
         if let dialog = activeDialog {
@@ -271,6 +289,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         compactBar.setQueryText("", notifyDelegate: false)
         compactBar.setExpanded(false, filterMode: .all)
         compactBar.setSearchFocused(false)
+        resultsView.prepareForHide()
         resultsView.isHidden = true
         if let dialog = activeDialog {
             relayoutForCurrentDialog(dialog)
@@ -418,6 +437,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         activeLayoutConstraints.removeAll()
 
         if !isExpanded {
+            resultsView.prepareForHide()
             resultsView.isHidden = true
             activeLayoutConstraints = [
                 compactBar.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor),
@@ -436,6 +456,7 @@ final class CompanionPanelController: NSObject, NSWindowDelegate, CompactBarView
         let popoverH = resultsView.preferredHeight(maxHeight: maxPopover)
         let expandedFrame = layout.expandedPanelFrame(popoverHeight: popoverH, gap: popoverGap)
 
+        resultsView.prepareForShow()
         resultsView.isHidden = false
 
         if layout.popoverOpensBelowBar {

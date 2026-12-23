@@ -80,6 +80,7 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
     private var selectedRowIndex: Int = -1
     private var hoveredRowIndex: Int = -1
     private var isSaveDialog: Bool = false
+    private var toolTipsEnabled: Bool = true
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -338,6 +339,30 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
         return nil
     }
 
+    /// Re-enables row tooltips on live cells when the results popover expands.
+    func prepareForShow() {
+        guard !toolTipsEnabled else { return }
+        toolTipsEnabled = true
+        tableView.enumerateAvailableRowViews { rowView, _ in
+            if let cell = rowView.view(atColumn: 0) as? DirectoryRowCellView {
+                cell.setToolTipsEnabled(true)
+            }
+        }
+    }
+
+    /// Clears hover state and active tooltips on all live row cells before the results popover
+    /// collapses or orders out, preventing orphaned AppKit `AXHelpTag` windows.
+    func prepareForHide() {
+        guard toolTipsEnabled || hoveredRowIndex != -1 else { return }
+        hoveredRowIndex = -1
+        toolTipsEnabled = false
+        tableView.enumerateAvailableRowViews { rowView, _ in
+            if let cell = rowView.view(atColumn: 0) as? DirectoryRowCellView {
+                cell.setToolTipsEnabled(false)
+            }
+        }
+    }
+
     func moveSelection(delta: Int) {
         guard !selectableIndices.isEmpty else { return }
         let currentPos = selectableIndices.firstIndex(of: selectedRowIndex) ?? 0
@@ -425,7 +450,8 @@ final class ResultsPopoverView: NSVisualEffectView, NSTableViewDataSource, NSTab
                 quickSlot: quickSlot,
                 isSelected: row == selectedRowIndex,
                 isHovered: row == hoveredRowIndex,
-                isSaveDialog: isSaveDialog
+                isSaveDialog: isSaveDialog,
+                toolTipsEnabled: toolTipsEnabled
             )
             view.onPinToggled = { [weak self] path in
                 self?.delegate?.resultsViewDidTogglePin(path: path)
@@ -510,6 +536,7 @@ private final class DirectoryRowCellView: NSView {
     private var isSelectedState: Bool = false
     private var isHoveredState: Bool = false
     private var isSaveDialogState: Bool = false
+    private var toolTipsEnabled: Bool = true
     private var trackingArea: NSTrackingArea?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
@@ -576,7 +603,6 @@ private final class DirectoryRowCellView: NSView {
         actionButton.isBordered = false
         actionButton.target = self
         actionButton.action = #selector(handleActionClicked)
-        actionButton.toolTip = "Pin or unpin favorite (⌘D)"
         actionButton.translatesAutoresizingMaskIntoConstraints = false
 
         let rightStack = NSStackView(views: [badgeContainer, shortcutLabel, actionButton])
@@ -655,12 +681,24 @@ private final class DirectoryRowCellView: NSView {
         updateHighlightAppearance()
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        setToolTipIfChanged(nil)
+        actionButton.setToolTipIfChanged(nil)
+        currentItem = nil
+        currentPath = ""
+        isFavorite = false
+        isSelectedState = false
+        isHoveredState = false
+    }
+
     func configure(
         item: DirectoryItem,
         quickSlot: Int?,
         isSelected: Bool,
         isHovered: Bool,
-        isSaveDialog: Bool
+        isSaveDialog: Bool,
+        toolTipsEnabled: Bool
     ) {
         currentItem = item
         currentPath = item.path
@@ -668,7 +706,8 @@ private final class DirectoryRowCellView: NSView {
         isSelectedState = isSelected
         isHoveredState = isHovered
         isSaveDialogState = isSaveDialog
-        toolTip = item.path
+        self.toolTipsEnabled = toolTipsEnabled
+        setToolTipIfChanged(toolTipsEnabled ? item.path : nil)
 
         // Fixed-column tabular ⌘1..⌘9 hint
         if let slot = quickSlot {
@@ -679,6 +718,18 @@ private final class DirectoryRowCellView: NSView {
             shortcutLabel.alphaValue = 0.0
         }
 
+        updateHighlightAppearance()
+    }
+
+    func setToolTipsEnabled(_ enabled: Bool) {
+        toolTipsEnabled = enabled
+        if !enabled {
+            isHoveredState = false
+            setToolTipIfChanged(nil)
+            actionButton.setToolTipIfChanged(nil)
+        } else {
+            setToolTipIfChanged(currentItem?.path)
+        }
         updateHighlightAppearance()
     }
 
@@ -798,7 +849,10 @@ private final class DirectoryRowCellView: NSView {
                 let showPin = isFavorite || isSelectedState || isHoveredState
                 actionButton.alphaValue = showPin ? 1.0 : 0.0
                 actionButton.isEnabled = showPin
-                actionButton.toolTip = isFavorite ? "Unpin favorite (⌘D)" : "Pin favorite (⌘D)"
+                let pinToolTip = (toolTipsEnabled && showPin)
+                    ? (isFavorite ? "Unpin favorite (⌘D)" : "Pin favorite (⌘D)")
+                    : nil
+                actionButton.setToolTipIfChanged(pinToolTip)
                 actionButton.image = NSImage(
                     systemSymbolName: isFavorite ? "star.fill" : "star",
                     accessibilityDescription: isFavorite ? "Unpin favorite" : "Pin favorite"
@@ -811,7 +865,10 @@ private final class DirectoryRowCellView: NSView {
                 let showFolderAction = item.exists && (isSelectedState || isHoveredState)
                 actionButton.alphaValue = showFolderAction ? 1.0 : 0.0
                 actionButton.isEnabled = showFolderAction
-                actionButton.toolTip = "Jump to enclosing folder (⌥↵)"
+                let folderToolTip = (toolTipsEnabled && showFolderAction)
+                    ? "Jump to enclosing folder (⌥↵)"
+                    : nil
+                actionButton.setToolTipIfChanged(folderToolTip)
                 actionButton.image = NSImage(
                     systemSymbolName: "folder",
                     accessibilityDescription: "Jump to enclosing folder"
