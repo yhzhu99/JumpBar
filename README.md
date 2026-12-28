@@ -59,11 +59,32 @@ Shortcuts are registered dynamically **only while an Open or Save dialog is open
 
 ## Requirements
 
-- macOS 14.0+ (Apple Silicon or Intel)
-- Swift 6.0+ toolchain (Xcode or macOS Command Line Tools)
+- macOS 14.0+ (prebuilt releases for Apple Silicon; Intel Macs can build from source)
 - **[Tinycast](https://tinycast.dev)** recommended for instant full-disk file & folder search (JumpBar still works with Finder windows, Favorites, History, `zoxide`, and direct `~/` or `/` paths even when Tinycast is not installed)
+- Swift 6.0+ toolchain (Xcode or macOS Command Line Tools) — only required when building from source
 
 ## Quickstart
+
+### Download (GitHub Releases)
+
+1. Download the latest `JumpBar-*-macOS-arm64.zip` from [GitHub Releases](https://github.com/yhzhu99/JumpBar/releases/latest).
+2. Double-click the `.zip` file to extract **JumpBar.app**, then drag it into your **Applications** folder.
+3. **Open JumpBar for the first time:**
+   - Double-click **JumpBar** in **Applications**.
+   - If macOS shows a security warning, click **Done** (or **OK**), open **System Settings → Privacy & Security**, scroll down to the **Security** section, and click **Open Anyway** next to JumpBar. Confirm with your Mac password or Touch ID, then click **Open**.
+   <details>
+   <summary>If macOS does not show an "Open Anyway" button</summary>
+
+   Open **Terminal**, run the line below, and open JumpBar again:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/JumpBar.app
+   ```
+
+   </details>
+4. **Grant two permissions in the welcome window:**
+   - **Accessibility** *(Required)* — lets JumpBar dock beneath Open and Save dialogs and switch folders for you. Enable **JumpBar** in **System Settings → Privacy & Security → Accessibility**.
+   - **Finder** *(Recommended)* — lets JumpBar show your open Finder windows for one-click jumping. Click **Allow** when macOS asks to control Finder (manage anytime in **System Settings → Privacy & Security → Automation → JumpBar → Finder**).
 
 ### Build & Install Locally
 
@@ -79,7 +100,7 @@ cd JumpBar
 open /Applications/JumpBar.app
 ```
 
-On first launch, JumpBar opens a clean setup window to grant **Accessibility** (required to dock beneath dialogs and switch paths) and **Finder Automation** (recommended for open Finder window detection).
+On first launch, follow the same **Accessibility** and **Finder** permission steps in JumpBar's welcome window.
 
 ### Development & Tests
 
